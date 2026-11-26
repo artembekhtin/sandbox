@@ -1,0 +1,8 @@
+#!/bin/sh
+# Обёртка над VS Code: в контейнере нет GPU, а без --disable-gpu Electron спамит ошибками и ест CPU.
+# --no-sandbox: setuid chrome-sandbox не работает под no-new-privileges, а userns-песочницу
+# режет seccomp Docker — без флага окно не открывается (проверено, см. README).
+# Изоляцию даёт сам контейнер.
+# На Docker Desktop ядро WSL2: без этого скрипт code спрашивает «continue anyway?» и висит
+export DONT_PROMPT_WSL_INSTALL=1
+exec /usr/share/code/bin/code --disable-gpu --no-sandbox "$@"

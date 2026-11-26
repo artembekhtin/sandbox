@@ -1,0 +1,7 @@
+# Проверка пароля для VeNCrypt Plain в Xvnc (VNC_AUTH=plain).
+# Не pam_unix: Xvnc не root, а setgid unix_chkpwd под no-new-privileges не читает /etc/shadow.
+# Файл с хэшем генерирует cs-entrypoint из /etc/shadow, 0440 root:<пользователь места>.
+auth     required pam_pwdfile.so pwdfile=/run/coding-sandbox/vnc-plain.pwd
+account  required pam_permit.so
+password required pam_deny.so
+session  required pam_permit.so

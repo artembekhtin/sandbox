@@ -1,0 +1,15 @@
+{
+  "$schema": "https://pi.dev/schemas/models.schema.json",
+  "providers": {
+    "litellm": {
+      "name": "LiteLLM",
+      "baseUrl": "${LLM_GATEWAY_URL}/v1",
+      "api": "openai-completions",
+      "apiKey": "$LITELLM_API_KEY",
+      "models": [
+        { "id": "${LLM_MODEL_DEFAULT}", "contextWindow": 128000, "maxTokens": 16384 },
+        { "id": "${LLM_MODEL_FAST}", "contextWindow": 128000, "maxTokens": 16384 }
+      ]
+    }
+  }
+}

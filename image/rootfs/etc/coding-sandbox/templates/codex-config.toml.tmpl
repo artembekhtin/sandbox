@@ -1,0 +1,27 @@
+# Генерируется entrypoint при каждом старте места. Правки здесь пропадут.
+# Ключ сюда не пишется: Codex берёт его из переменной LITELLM_API_KEY (env_key).
+# Подписка ChatGPT — отдельной командой codex-personal (CODEX_HOME=~/.codex-personal).
+model = "${LLM_MODEL_DEFAULT}"
+model_provider = "litellm"
+check_for_update_on_startup = false
+web_search = "disabled"
+${CODEX_SANDBOX_LINE}
+
+[model_providers.litellm]
+name = "LiteLLM"
+base_url = "${LLM_GATEWAY_URL}/v1"
+env_key = "LITELLM_API_KEY"
+wire_api = "responses"
+stream_idle_timeout_ms = 7200000
+stream_max_retries = 5
+request_max_retries = 4
+
+[analytics]
+enabled = false
+
+[feedback]
+enabled = false
+
+[otel]
+exporter = "none"
+metrics_exporter = "none"

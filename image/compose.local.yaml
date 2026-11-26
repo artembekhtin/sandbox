@@ -1,0 +1,43 @@
+# Локальный тест одного рабочего места на Docker Desktop.
+#   docker compose -f image/compose.local.yaml up -d --build
+name: cs-test
+
+services:
+  seat1:
+    build:
+      context: .
+    image: coding-sandbox/workstation:dev
+    container_name: cs-test-seat1
+    hostname: cs-test-seat1
+    env_file: .env.local
+    ports:
+      - "127.0.0.1:22001:2222"
+      - "127.0.0.1:5901:5901"
+    init: true
+    restart: unless-stopped
+    # Минимум, найденный перебором (см. README): без любого из них ломается sshd или смена uid
+    cap_drop: [ALL]
+    cap_add:
+      - CHOWN         # entrypoint: chown root:dev; sshd: chown pty пользователю
+      - SETUID        # supervisord user=dev, setpriv, sshd
+      - SETGID
+      - SYS_CHROOT    # privsep sshd-auth/sshd-session chroot в /run/sshd
+      - KILL          # supervisord и sshd шлют сигналы процессам dev
+      - AUDIT_WRITE   # sshd (Debian, --with-audit=linux) рвёт tty-сессию, если не может записать audit
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 2048
+    mem_limit: 4g
+    # Electron (VS Code) кладёт буферы в /dev/shm; 64 МБ по умолчанию мало
+    shm_size: 512m
+    volumes:
+      - cs-test-seat1-home:/home/dev
+    networks: [cs-test-net]
+
+volumes:
+  cs-test-seat1-home:
+    name: cs-test-seat1-home
+
+networks:
+  cs-test-net:
+    name: cs-test-net

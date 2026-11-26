@@ -1,0 +1,156 @@
+# vnc-seat
+
+Рабочие места coding-sandbox (XFCE по VNC + SSH, агенты и VS Code) на одной Debian 12/13 с Docker.
+Одно место = контейнер `vnc-<login>` + тома `vnc-<login>-home` (`/home/<login>`) и
+`vnc-<login>-state` (ключи хоста SSH и TLS-сертификат VNC — не меняются при пересоздании).
+
+## 1. Перенести и собрать
+
+```bash
+sudo apt install git docker.io iproute2 iptables   # или Docker CE
+git clone https://github.com/artembekhtin/sandbox && cd sandbox/vnc-seat
+sudo ./vnc-seat.sh build                                # ~15 мин, нужен интернет
+docker image ls coding-sandbox/workstation              # проверка: тег latest есть
+```
+
+Без интернета на хосте — собрать у себя и перекинуть образ:
+`docker save coding-sandbox/workstation:latest | gzip | ssh debian-host 'gunzip | docker load'`.
+
+## 2. Настроить и создать место
+
+Все команды, кроме `list`, — от root (`sudo`): файл настроек 0600 root, фаервол — iptables.
+
+```bash
+sudo ./vnc-seat.sh init                 # шаблон /etc/vnc-seat.conf с комментариями (существующий не трогает)
+sudo nano /etc/vnc-seat.conf            # GATEWAY_IP, ключ и модели LiteLLM, при нужде ALLOW_OUT
+sudo ./vnc-seat.sh create alice         # пароль спросит дважды — не попадёт в history
+sudo ./vnc-seat.sh create bob --vnc-auth vncauth --no-sudo --vnc-port 5912 --bind 10.0.0.5
+sudo LLM_API_KEY=sk-... ./vnc-seat.sh create carol --model gpt-x   # свой ключ места
+```
+
+Ключи `/etc/vnc-seat.conf`: `GATEWAY_IP` (адрес GATEWAY-AI), `LLM_PORT=4000` (LiteLLM),
+`PROXY_PORT=3128` (Squid на том же хосте), `LLM_API_KEY` (ключ по умолчанию, можно пустым),
+`LLM_MODEL_DEFAULT`, `LLM_MODEL_FAST`, `CLAUDE_MODEL_OPUS/SONNET/HAIKU`, `NET_CIDR=172.31.0.0/24`,
+`ALLOW_OUT` (через пробел `cidr:порты/proto`, например `"10.0.5.17/32:22,443/tcp"`),
+`EGRESS=filtered|open`. Другой путь — env `VNC_SEAT_CONF`. Файл source-ится, только если владелец
+root и он не доступен на запись группе/всем; значения проверяются (IP, порты, CIDR, формат ключа).
+Флаги `create` перекрывают файл: `--gateway IP --llm-port N --proxy-port N --api-key KEY --model M
+--fast-model M --claude-model M` (ключ можно и в env `LLM_API_KEY`).
+
+Скрипт ждёт healthy и печатает `VNC: <ip>:<порт> логин <login>`, команду SSH, SHA-256 сертификата
+VNC и отпечатки ключей хоста — сверьте их при первом подключении. Проверка: `./vnc-seat.sh list`.
+Пароль можно передать аргументом или через `SEAT_PASSWORD=...`, но интерактивный ввод безопаснее.
+В контейнер он идёт через временный env-файл 0600, не через `-e` (видно в `ps`). Он виден в
+`docker inspect` — то есть всем, у кого есть доступ к Docker (они и так root на хосте).
+
+Без ключа LiteLLM `claude`/`codex`/`opencode`/`pi` не настроены на шлюз (пометка в README на рабочем
+столе); прокси и `*-personal` работают.
+
+## 3. Сеть, прокси, фаервол
+
+- Места — в docker-сети `vnc_net` (`NET_CIDR`, мост `br-vnc-seat`, `enable_icc=false`: места не
+  видят друг друга). В `/etc/hosts` места — `gateway-ai` → `GATEWAY_IP`.
+- В контейнере `HTTP(S)_PROXY`/`http(s)_proxy=http://gateway-ai:PROXY_PORT`,
+  `NO_PROXY=gateway-ai,localhost,127.0.0.1,::1`, `LLM_GATEWAY_URL=http://gateway-ai:LLM_PORT`.
+  Весь веб (apt, npm, pip, git по https, подписки) идёт через Squid; для apt прокси дублируется в
+  `/etc/apt/apt.conf.d/90cs-proxy` (apt не берёт env без `sudo -E`).
+- `EGRESS=filtered` (по умолчанию): цепочка `VNC-SEAT-EGRESS`, на неё прыжки из `DOCKER-USER`
+  (наружу) и `INPUT` (к самому хосту) для `-i br-vnc-seat`. Разрешено: ответы (ESTABLISHED,RELATED),
+  `GATEWAY_IP:LLM_PORT` и `GATEWAY_IP:PROXY_PORT` по tcp, `ALLOW_OUT`. Остальное — DROP с записью в
+  журнал ядра (`VNC-SEAT-DROP`, не больше 10 в минуту). Цепочка пересобирается одной транзакцией
+  `iptables-restore --noflush`, повторный `apply` дублей не даёт.
+- **DNS из мест закрыт** — он не нужен: шлюз по IP через `/etc/hosts`, веб-имена резолвит Squid.
+  Утилиты, которые ходят в сеть мимо прокси по имени, работать не будут — так и задумано.
+  Закрыт он двумя способами: порт 53 не разрешён в цепочке, а места создаются с `--dns 192.0.2.1`
+  (немой адрес): при loopback-резолвере хоста (systemd-resolved, dnsmasq) встроенный DNS Docker
+  иначе резолвит из пространства хоста, мимо фаервола. В режиме `open` DNS тоже закрыт.
+- Входящие на опубликованные порты мест не фильтруются (доступ извне нужен) — ограничивайте их
+  `--bind` или своим фаерволом.
+- Переживает перезапуск docker и перезагрузку: `create` ставит `vnc-seat-firewall.service`
+  (After/PartOf `docker.service`, вызывает `vnc-seat.sh firewall apply`). Юнит ссылается на скрипт по
+  абсолютному пути — после переноса каталога `sudo ./vnc-seat.sh firewall install` ещё раз.
+
+```bash
+sudo ./vnc-seat.sh firewall status     # цепочка со счётчиками, прыжки, состояние юнита
+sudo ./vnc-seat.sh firewall apply      # после правки conf (ALLOW_OUT, GATEWAY_IP, EGRESS)
+sudo ./vnc-seat.sh firewall install    # apply + systemd-юнит
+journalctl -k | grep VNC-SEAT-DROP     # что было отброшено
+```
+
+- `EGRESS=open`: цепочка удаляется, места выходят куда угодно, включая внутреннюю сеть; скрипт
+  предупреждает. Прокси в env остаётся.
+
+## 4. Агенты: шлюз и личные подписки
+
+| Команда | Куда ходит | Вход |
+|---|---|---|
+| `claude` | LiteLLM (`ANTHROPIC_BASE_URL=http://gateway-ai:4000`, ключ места) | не нужен |
+| `codex` | LiteLLM (`~/.codex/config.toml`, провайдер `litellm`) | не нужен |
+| `opencode`, `pi` | только LiteLLM | не нужен |
+| `claude-personal` | Anthropic напрямую через Squid, `CLAUDE_CONFIG_DIR=~/.claude-personal` | подписка Pro/Max |
+| `codex-personal` | OpenAI (ChatGPT) через Squid, `CODEX_HOME=~/.codex-personal` | подписка ChatGPT |
+
+- `claude-personal`: первый запуск показывает выбор способа входа и ссылку на claude.ai. Ссылку
+  открыть в браузере на своём ПК, войти, код вставить в терминал (`Paste code here if prompted`).
+  Браузера в образе нет. Обёртка убирает `ANTHROPIC_BASE_URL/AUTH_TOKEN/API_KEY/DEFAULT_*`, токен
+  лежит в `~/.claude-personal/.credentials.json`.
+- `codex-personal login --device-auth`: печатает ссылку и одноразовый код. Перед этим в ChatGPT
+  включить «device code login» (Settings → Security; для workspace — разрешает администратор).
+  В `~/.codex-personal/config.toml` — `forced_login_method = "chatgpt"`.
+- Почему так устроено: managed settings Claude Code (`/etc/claude-code/managed-settings.json`) и
+  системный слой Codex (`/etc/codex/`) действуют при любом `CLAUDE_CONFIG_DIR`/`CODEX_HOME`. Поэтому
+  адрес шлюза там больше не задаётся (он в `/etc/profile.d/llm-gateway.sh` и `~/.codex/config.toml`),
+  а в системных файлах осталось только общее: отключение телеметрии и автообновлений.
+
+## 5. Squid на GATEWAY-AI (не в этом скрипте)
+
+Прокси с фильтром доменов живёт на GATEWAY-AI и настраивается его администратором; скрипт только
+пускает места к `GATEWAY_IP:PROXY_PORT`. Тестовый конфиг — `tests/squid.conf`.
+
+Что разрешить на Squid для мест (проверено на тестовом стенде по `access.log`, `tests/squid.conf`):
+
+| Назначение | Домены | Источник |
+|---|---|---|
+| Пакеты и код | `deb.debian.org`, `registry.npmjs.org`, `pypi.org`, `files.pythonhosted.org`, `github.com` (+ ваш GitLab — лучше через `ALLOW_OUT` напрямую) | лог Squid на стенде |
+| Подписка Claude (`claude-personal`) | `api.anthropic.com` (запросы модели), `platform.claude.com` (обмен и обновление OAuth-токена), `claude.ai`, `claude.com` (аутентификация аккаунта); `sso.claude.com` — только если у организации SSO | [network-config](https://code.claude.com/docs/en/network-config#network-access-requirements); на стенде `claude-personal` обратился к `api.anthropic.com` и `platform.claude.com` |
+| Подписка ChatGPT (`codex-personal`) | `auth.openai.com` (вход по коду устройства, проверено на стенде), `chatgpt.com` (запросы модели при входе ChatGPT, `chatgpt.com/backend-api/codex` — по исходникам codex-rs, официального списка нет) | [learn.chatgpt.com/docs/auth](https://learn.chatgpt.com/docs/auth) |
+| Закрыть | `api.openai.com` (API по ключу мимо LiteLLM), `openrouter.ai`; при желании `ab.chatgpt.com` (метрики Codex, у нас выключены) | — |
+
+`console.anthropic.com` в текущем списке Anthropic нет (консоль переехала на `platform.claude.com`),
+`downloads.claude.ai` нужен только apt-репозиторию Claude Code. Ссылку входа (`claude.com/cai/oauth/...`,
+`auth.openai.com/codex/device`) пользователь открывает в браузере своего ПК, место туда не ходит.
+
+Проверочный стенд (systemd + вложенный Docker + отдельный «gateway» со Squid): `tests/stand.sh`.
+
+## 6. Обслуживание
+
+```bash
+sudo ./vnc-seat.sh stop alice; sudo ./vnc-seat.sh start alice
+sudo ./vnc-seat.sh passwd alice       # пересоздаёт контейнер с новым паролем, home и ключи сохраняются
+sudo ./vnc-seat.sh rm alice           # тома остаются
+sudo ./vnc-seat.sh rm alice --purge   # и тома (спросит подтверждение)
+```
+
+## Безопасность
+
+- **По умолчанию `--bind 0.0.0.0`: место доступно всем, кто видит хост.** Ограничьте порты
+  фаерволом (Docker обходит INPUT — правила в цепочке `DOCKER-USER`) или задайте `--bind` адресом
+  доверенной сети.
+- **`--vnc-auth plain` (по умолчанию):** VeNCrypt `X509Plain,TLSPlain`, трафик шифруется TLS, вход
+  логином и паролем. Сертификат самоподписанный, сверьте отпечаток. `TLSPlain` — анонимный TLS
+  без проверки сервера (от MITM не защищает), поэтому клиенту лучше выбирать `X509Plain`.
+- **`--vnc-auth vncauth`: шифрования нет**, пароль — первые 8 символов пароля места. Только в
+  доверенной сети или через SSH-туннель (`ssh -L 5901:127.0.0.1:5901 ...`, тогда VNC публиковать на
+  `--bind 127.0.0.1`).
+- **Клиенты с VeNCrypt Plain:** TigerVNC Viewer — да (проверено: TLSPlain и X509Plain с `-X509CA <cert>`; логин/пароль из `VNC_USERNAME`
+  / `VNC_PASSWORD` или диалога). Remmina — да (VNC-плагин на libvncclient, поле «Username»; руками
+  не проверялось). RealVNC Viewer VeNCrypt не поддерживает — с ним только `--vnc-auth vncauth`.
+- **sudo по умолчанию.** `sudo` — setuid-программа, а под `no-new-privileges` setuid не повышает
+  права. Поэтому место с sudo запускается без `no-new-privileges` и с набором capabilities Docker
+  по умолчанию (не privileged, без `SYS_ADMIN`/`NET_ADMIN`): пользователь — root внутри своего
+  контейнера (apt и т.п.), но не на хосте. `--no-sudo` — жёсткий режим как у мест Ansible:
+  `cap_drop ALL` + 6 caps + `no-new-privileges`.
+- **userns-remap.** Без него root в контейнере — тот же uid 0, что root хоста (отделён только
+  capabilities/seccomp), скрипт предупреждает при create. Включить: в `/etc/docker/daemon.json`
+  `{"userns-remap": "default"}` и `systemctl restart docker` — это затрагивает все контейнеры
+  машины (старые тома и образы «пропадут» из вида), поэтому скрипт демон не меняет.

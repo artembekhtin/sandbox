@@ -31,11 +31,13 @@ usage() {
       Перекрывают /etc/vnc-seat.conf:
       --gateway ИМЯ|IP --llm-port N --proxy-port N --api-key KEY (или env LLM_API_KEY)
       --model M --fast-model M --claude-model M
+      Ключ LiteLLM: --api-key/env, иначе выпускается автоматически (LITELLM_ADMIN_KEY в conf);
+      --no-gateway-key — место без шлюза (только *-personal и прокси)
   vnc-seat.sh firewall apply|install|status   egress-фильтр мест (iptables) и ретранслятор gateway-ai (systemd)
   vnc-seat.sh list
   vnc-seat.sh start|stop <login>
   vnc-seat.sh passwd <login> [<password>]
-  vnc-seat.sh rm <login> [--purge [--yes]]
+  vnc-seat.sh rm <login> [--purge [--yes]]   (при автовыпуске отзывает и ключ vnc-<login>)
 Пароль без аргумента берётся из env SEAT_PASSWORD или спрашивается дважды (не попадает в history).
 Файл настроек — env VNC_SEAT_CONF (по умолчанию /etc/vnc-seat.conf).
 EOF2
@@ -61,7 +63,7 @@ RE_KEY='^[A-Za-z0-9._~+/=-]{8,512}$'
 conf_template() {
   cat <<'EOF'
 # Настройки vnc-seat.sh (bash: КЛЮЧ=значение, без пробелов вокруг =). Права 0600, владелец root:
-# здесь ключ LiteLLM. Флаги create (--gateway, --api-key, --model ...) перекрывают значения отсюда.
+# здесь ключ LiteLLM. Флаги create (--gateway, --model ...) перекрывают значения отсюда.
 
 # GATEWAY-AI: хост, где работают LiteLLM и Squid, — имя (резолвится на этом хосте) или IPv4.
 # Места ходят на него через ретранслятор на хосте и видят его как gateway-ai; имя резолвится
@@ -72,9 +74,19 @@ LLM_PORT=4000
 # Squid на том же хосте: через него весь веб из мест (apt, npm, pip, git по https, подписки)
 PROXY_PORT=3128
 
-# Виртуальный ключ LiteLLM по умолчанию (лучше свой на каждое место: create --api-key).
-# Пусто — claude/codex/opencode/pi не настраиваются на шлюз, остаются *-personal и прокси.
-LLM_API_KEY=
+# Автовыпуск ключей мест: ключ пользователя LiteLLM vnc-seat-host с ролью internal_user
+# (НЕ мастер-ключ; как завести — README, «Ключи gateway»). create выпускает месту ключ
+# с алиасом vnc-<login>, rm его отзывает. Пусто — автовыпуск выключен: create требует
+# --api-key или env LLM_API_KEY, либо --no-gateway-key (место без шлюза).
+LITELLM_ADMIN_KEY=
+# Admin API LiteLLM: скрипт ходит туда с хоста сам, не через ретранслятор.
+# Пусто — http://GATEWAY:LLM_PORT (при LLM_PORT=443 — https://GATEWAY). https проверяет сертификат
+LITELLM_ADMIN_URL=
+# CA внутреннего сертификата LiteLLM (PEM), если он не из системного хранилища
+LITELLM_CA_FILE=
+# Бюджет каждого выпускаемого ключа: USD и период сброса (30d, 4w, 1mo, 12h)
+KEY_MAX_BUDGET=20
+KEY_BUDGET_DURATION=30d
 # Имена моделей в LiteLLM: для codex/opencode/pi и для Claude Code
 LLM_MODEL_DEFAULT=
 LLM_MODEL_FAST=
@@ -121,6 +133,7 @@ relay_env_get() { [ -r "$RELAY_ENV" ] && sed -n "s/^$1=//p" "$RELAY_ENV" | tail 
 load_conf() {
   GATEWAY="" GATEWAY_IP="" LLM_PORT=4000 PROXY_PORT=3128 LLM_API_KEY="" LLM_MODEL_DEFAULT="" LLM_MODEL_FAST=""
   CLAUDE_MODEL_OPUS="" CLAUDE_MODEL_SONNET="" CLAUDE_MODEL_HAIKU="" NET_CIDR=172.31.0.0/24 ALLOW_OUT="" EGRESS=filtered
+  LITELLM_ADMIN_KEY="" LITELLM_ADMIN_URL="" LITELLM_CA_FILE="" KEY_MAX_BUDGET=20 KEY_BUDGET_DURATION=30d
   if [ ! -e "$CONF" ]; then CONF_FOUND=0; return 0; fi
   CONF_FOUND=1
   [ -r "$CONF" ] || die "$CONF не читается — запустите через sudo"
@@ -134,6 +147,96 @@ load_conf() {
   . "$CONF"
   # Конфиги прежней версии: GATEWAY_IP=<IPv4>
   GATEWAY=${GATEWAY:-$GATEWAY_IP}
+  # Прежняя версия брала общий ключ отсюда: один ключ на все места не даёт ни лимита, ни учёта по людям
+  if [ -n "$LLM_API_KEY" ]; then
+    log "ВНИМАНИЕ: LLM_API_KEY в $CONF — общий ключ игнорируется: у каждого места свой (LITELLM_ADMIN_KEY или create --api-key)"
+    LLM_API_KEY=""
+  fi
+}
+
+# Автовыпуск ключей: проверка и адрес admin API по умолчанию. 0 — автовыпуск включён
+check_keys_conf() {
+  [[ $KEY_MAX_BUDGET =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "KEY_MAX_BUDGET='$KEY_MAX_BUDGET': число, USD"
+  [[ $KEY_BUDGET_DURATION =~ ^[0-9]+(s|m|h|d|w|mo)$ ]] || die "KEY_BUDGET_DURATION='$KEY_BUDGET_DURATION': например 30d, 4w, 1mo"
+  [ -n "$LITELLM_ADMIN_KEY" ] || return 1
+  [[ $LITELLM_ADMIN_KEY =~ $RE_KEY ]] || die "LITELLM_ADMIN_KEY: недопустимый формат (значение не показываю)"
+  if [ -z "$LITELLM_ADMIN_URL" ]; then
+    [ -n "$GATEWAY" ] || die "LITELLM_ADMIN_URL не задан, а GATEWAY пуст — не знаю, куда идти за ключами"
+    LITELLM_ADMIN_URL=http://$GATEWAY:$LLM_PORT
+    [ "$LLM_PORT" != 443 ] || LITELLM_ADMIN_URL=https://$GATEWAY
+  fi
+  LITELLM_ADMIN_URL=${LITELLM_ADMIN_URL%/}
+  [[ $LITELLM_ADMIN_URL =~ ^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$ ]] \
+    || die "LITELLM_ADMIN_URL='$LITELLM_ADMIN_URL': нужен адрес вида http://ai-gateway-prod:4000 или https://ai-gateway-prod"
+  if [ -n "$LITELLM_CA_FILE" ]; then
+    [[ $LITELLM_CA_FILE == /* && $LITELLM_CA_FILE != *[\"\\]* ]] || die "LITELLM_CA_FILE: нужен абсолютный путь"
+    [ -r "$LITELLM_CA_FILE" ] || die "LITELLM_CA_FILE=$LITELLM_CA_FILE не читается"
+  fi
+  command -v curl >/dev/null || die "автовыпуск ключей: нужен curl (apt-get install curl)"
+}
+
+# POST в admin API LiteLLM; тело JSON — stdin. Ключ — в конфиге curl (-K), тело — stdin, ответ — файл:
+# ни ключ места, ни ключ vnc-seat-host не попадают в argv (ps). Результат: LL_CODE, LL_RESP.
+llm_admin() {
+  local d rc=0
+  d=$(mktemp -d)
+  (umask 077; printf 'header = "Authorization: Bearer %s"\n' "$LITELLM_ADMIN_KEY" > "$d/curl.cfg")
+  [ -z "$LITELLM_CA_FILE" ] || printf 'cacert = "%s"\n' "$LITELLM_CA_FILE" >> "$d/curl.cfg"
+  LL_CODE=$(curl -sS --max-time 30 -K "$d/curl.cfg" -H 'Content-Type: application/json' \
+    --data-binary @- -o "$d/resp" -w '%{http_code}' "$LITELLM_ADMIN_URL$1" 2>"$d/err") || rc=$?
+  LL_RESP=$(cat "$d/resp" 2>/dev/null || true)
+  LL_CURL=""
+  if [ "$rc" != 0 ]; then
+    LL_CODE=000
+    LL_CURL=$(head -n 1 "$d/err" | head -c 200)
+    # 60 — сертификат не проверен, 35 — TLS-рукопожатие не прошло (часто https на http-порт)
+    case "$rc" in
+      60) LL_CURL="$LL_CURL — сертификат LiteLLM не проверен: укажите его CA в LITELLM_CA_FILE ($CONF)" ;;
+      35) LL_CURL="$LL_CURL — TLS не установлен: проверьте схему и порт в LITELLM_ADMIN_URL" ;;
+    esac
+  fi
+  rm -rf "$d"
+}
+
+# Текст ошибки LiteLLM для экрана — без того, что похоже на ключ
+llm_err() {
+  local m
+  [ -z "$LL_CURL" ] || { printf '%s' "$LL_CURL"; return 0; }
+  m=$(sed -n 's/.*"message":"\([^"]*\)".*/\1/p' <<<"$LL_RESP")
+  printf '%s' "${m:-${LL_RESP:0:300}}" | sed 's/sk-[A-Za-z0-9_-]*/sk-***/g' | head -c 300
+}
+
+# Выпустить ключ места в LLM_API_KEY (на экран не выводится)
+key_issue() {
+  local alias host
+  alias=$(cname "$LOGIN") host=$(hostname 2>/dev/null || true)
+  valid_host "$host" || host=unknown
+  # Значения проверены регулярками выше, экранировать в JSON нечего
+  llm_admin /key/generate <<EOF
+{"key_alias":"$alias","max_budget":$KEY_MAX_BUDGET,"budget_duration":"$KEY_BUDGET_DURATION","metadata":{"source":"vnc-seat","login":"$LOGIN","host":"$host"}}
+EOF
+  if [ "$LL_CODE" = 400 ] && grep -q 'already exists' <<<"$LL_RESP"; then
+    # Перевыпуск молча отобрал бы ключ у того, чьё место это было: решать администратору
+    die "в LiteLLM уже есть ключ с алиасом $alias (место удалили без отзыва?). Новый не выпускаю.
+  Удалите старый: UI LiteLLM → Virtual Keys → фильтр Key Alias = $alias → Delete
+  (или 'vnc-seat.sh rm $LOGIN', если ключ выпущен этим скриптом), затем повторите create"
+  fi
+  [ "$LL_CODE" = 200 ] || die "LiteLLM $LITELLM_ADMIN_URL/key/generate: HTTP $LL_CODE $(llm_err)"
+  LLM_API_KEY=$(sed -n 's/.*"key":"\([^"]*\)".*/\1/p' <<<"$LL_RESP")
+  [[ $LLM_API_KEY =~ $RE_KEY ]] || die "LiteLLM /key/generate: в ответе нет ключа"
+  log "выпущен ключ LiteLLM $alias (бюджет \$$KEY_MAX_BUDGET на $KEY_BUDGET_DURATION)"
+}
+
+# Отозвать ключ места; неудача — только предупреждение: удаление места не должно от неё зависеть
+key_revoke() {
+  local alias
+  alias=$(cname "$1")
+  llm_admin /key/delete <<<"{\"key_aliases\":[\"$alias\"]}"
+  case "$LL_CODE" in
+    200) echo "отозван ключ LiteLLM $alias" ;;
+    404) log "в LiteLLM нет ключа $alias (место было с ключом, заданным вручную, или ключ уже удалён)" ;;
+    *) log "ВНИМАНИЕ: ключ LiteLLM $alias не отозван (HTTP $LL_CODE $(llm_err)) — удалите его в UI LiteLLM (Virtual Keys)" ;;
+  esac
 }
 
 # Проверка сети и шлюза; $1=1 — GATEWAY обязателен
@@ -170,7 +273,7 @@ cmd_init() {
   chmod 0600 "$CONF.tmp"
   [ "$(id -u)" != 0 ] || chown root:root "$CONF.tmp"
   mv "$CONF.tmp" "$CONF"
-  echo "создан $CONF — впишите GATEWAY и ключ/модели LiteLLM"
+  echo "создан $CONF — впишите GATEWAY, LITELLM_ADMIN_KEY и модели LiteLLM"
 }
 
 # ---- Сеть мест ----
@@ -578,7 +681,7 @@ cmd_create() {
   if [ $# -gt 0 ] && [ "${1#--}" = "$1" ]; then pass_arg=$1; shift; fi
   VNC_PORT="" SSH_PORT="" BIND=0.0.0.0 VNC_AUTH=plain SUDO=1 MEM=4g CPUS=2 RES=1920x1080
   # Ключ из env запоминаем до conf: env и флаг важнее значения по умолчанию из файла
-  local no_ssh=0 env_key=${LLM_API_KEY:-} o_gw="" o_key="" o_model="" o_fast="" o_cmodel="" o_llm="" o_proxy=""
+  local no_ssh=0 no_key=0 auto_key=0 env_key=${LLM_API_KEY:-} o_gw="" o_key="" o_model="" o_fast="" o_cmodel="" o_llm="" o_proxy=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --vnc-port) VNC_PORT=${2:?}; shift 2 ;;
@@ -596,6 +699,7 @@ cmd_create() {
       --llm-port) o_llm=${2:?}; shift 2 ;;
       --proxy|--proxy-port) o_proxy=${2:?}; shift 2 ;;
       --api-key) o_key=${2:?}; shift 2 ;;
+      --no-gateway-key) no_key=1; shift ;;
       --model) o_model=${2:?}; shift 2 ;;
       --fast-model) o_fast=${2:?}; shift 2 ;;
       --claude-model) o_cmodel=${2:?}; shift 2 ;;
@@ -619,18 +723,23 @@ cmd_create() {
   relay_gw=$(relay_env_get GATEWAY)
   [ -z "$o_gw" ] || [ -z "$relay_gw" ] || [ "$o_gw" = "$relay_gw" ]     || log "ВНИМАНИЕ: ретранслятор переключается с $relay_gw на $o_gw — для всех мест"
   GATEWAY=${o_gw:-${GATEWAY:-$relay_gw}} LLM_PORT=${o_llm:-$LLM_PORT} PROXY_PORT=${o_proxy:-$PROXY_PORT}
-  LLM_API_KEY=${o_key:-${env_key:-$LLM_API_KEY}}
+  LLM_API_KEY=${o_key:-$env_key}
   LLM_MODEL_DEFAULT=${o_model:-$LLM_MODEL_DEFAULT} LLM_MODEL_FAST=${o_fast:-${LLM_MODEL_FAST:-$LLM_MODEL_DEFAULT}}
   # shellcheck disable=SC2034  # читаются косвенно через ${!v}
   if [ -n "$o_cmodel" ]; then CLAUDE_MODEL_OPUS=$o_cmodel CLAUDE_MODEL_SONNET=$o_cmodel CLAUDE_MODEL_HAIKU=$o_cmodel; fi
   [ "$CONF_FOUND" = 1 ] || [ -n "$GATEWAY" ] || die "нет $CONF: сначала 'vnc-seat.sh init' и впишите GATEWAY (или --gateway ИМЯ)"
   check_net_conf 1
   local v
-  if [ -n "$LLM_API_KEY" ]; then
-    [[ $LLM_API_KEY =~ $RE_KEY ]] || die "LLM_API_KEY: недопустимый формат (значение не показываю)"
-    [ -n "$LLM_MODEL_DEFAULT" ] || die "задан ключ LiteLLM, но нет LLM_MODEL_DEFAULT (conf или --model)"
-  else
-    log "ключа LiteLLM нет: claude/codex/opencode/pi не настроены на шлюз; работают *-personal через прокси"
+  if [ "$no_key" = 1 ]; then
+    [ -z "$LLM_API_KEY" ] || die "--no-gateway-key вместе с ключом (--api-key или env LLM_API_KEY) — выберите одно"
+    log "--no-gateway-key: claude/codex/opencode/pi не настроены на шлюз; работают *-personal через прокси"
+  elif [ -z "$LLM_API_KEY" ]; then
+    check_keys_conf && auto_key=1 \
+      || die "нужен ключ LiteLLM: --api-key KEY или env LLM_API_KEY (автовыпуск выключен: LITELLM_ADMIN_KEY в $CONF пуст); место без шлюза — --no-gateway-key"
+  fi
+  if [ -n "$LLM_API_KEY" ] || [ "$auto_key" = 1 ]; then
+    [ -z "$LLM_API_KEY" ] || [[ $LLM_API_KEY =~ $RE_KEY ]] || die "LLM_API_KEY: недопустимый формат (значение не показываю)"
+    [ -n "$LLM_MODEL_DEFAULT" ] || die "место со шлюзом, но нет LLM_MODEL_DEFAULT (conf или --model)"
   fi
   for v in LLM_MODEL_DEFAULT LLM_MODEL_FAST CLAUDE_MODEL_OPUS CLAUDE_MODEL_SONNET CLAUDE_MODEL_HAIKU; do
     [ -z "${!v}" ] || [[ ${!v} =~ $RE_MODEL ]] || die "$v: недопустимый формат"
@@ -670,6 +779,8 @@ cmd_create() {
   fi
 
   new_envfile
+  # Выпуск — последним перед запуском: на ошибках проверок выше ключ не должен остаться висеть
+  [ "$auto_key" = 0 ] || key_issue
   local px="http://gateway-ai:$PROXY_PORT" np="gateway-ai,localhost,127.0.0.1,::1"
   {
     echo "SEAT_NAME=$LOGIN"
@@ -690,7 +801,11 @@ cmd_create() {
       done
     fi
   } >> "$ENVF"
-  run_seat "$ENVF"
+  if ! run_seat "$ENVF"; then
+    # Иначе повторный create упрётся в занятый алиас
+    [ "$auto_key" = 0 ] || key_revoke "$LOGIN"
+    die "не удалось запустить $(cname "$LOGIN")"
+  fi
   rm -rf "$TMPD"
   log "контейнер $(cname "$LOGIN") создан, жду healthy…"
   wait_healthy "$(cname "$LOGIN")"
@@ -759,6 +874,14 @@ cmd_rm() {
   done
   check_login "$l"; need_docker
   ! exists "$l" || need_seat "$l"
+  load_conf
+  GATEWAY=${GATEWAY:-$(relay_env_get GATEWAY)}
+  local revoke=0
+  if [ -n "$LITELLM_ADMIN_KEY" ]; then
+    # Сначала в подоболочке: ошибка настроек ключей не должна мешать удалить место
+    if (check_keys_conf); then check_keys_conf; revoke=1
+    else log "ВНИМАНИЕ: ключ LiteLLM $(cname "$l") отозван не будет — исправьте $CONF или удалите ключ в UI LiteLLM"; fi
+  fi
   # Подтверждение до любых удалений: отказ не должен оставлять место наполовину удалённым
   if [ "$purge" = 1 ] && [ "$yes" = 0 ]; then
     [ -t 0 ] || die "--purge без терминала: добавьте --yes"
@@ -766,6 +889,8 @@ cmd_rm() {
     [ "$a" = "$l" ] || die "отменено"
   fi
   if exists "$l"; then docker rm -f "$(cname "$l")" >/dev/null; echo "удалён контейнер $(cname "$l")"; fi
+  # После контейнера: место не должно остаться живым с отозванным ключом
+  [ "$revoke" = 0 ] || key_revoke "$l"
   [ "$purge" = 1 ] || { echo "тома $(cname "$l")-home и $(cname "$l")-state сохранены (--purge удалит)"; return 0; }
   docker volume rm "$(cname "$l")-home" "$(cname "$l")-state" >/dev/null
   echo "удалены тома $(cname "$l")-home и $(cname "$l")-state"

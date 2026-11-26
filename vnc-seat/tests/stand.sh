@@ -14,7 +14,11 @@ NET=vs-test-net STAND=vs-test-stand GW=vs-test-gw
 # Имя gateway, как у заказчика: резолвится на «хосте» через DNS Docker (алиас в сети стенда)
 GW_NAME=ai-gateway-prod
 
-run_gw() { docker run -d --name "$GW" --network "$NET" --network-alias "$GW_NAME" --ip "$1" vs-test-gw >/dev/null; }
+# LITELLM_UPSTREAM — куда gateway пробрасывает :4000 (по умолчанию LiteLLM на хосте Docker Desktop)
+run_gw() {
+  docker run -d --name "$GW" --network "$NET" --network-alias "$GW_NAME" --ip "$1" \
+    -e LITELLM_UPSTREAM="${LITELLM_UPSTREAM:-host.docker.internal:4000}" vs-test-gw >/dev/null
+}
 
 regw() {
   docker rm -f "$GW" >/dev/null 2>&1 || true

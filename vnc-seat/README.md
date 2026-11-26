@@ -22,15 +22,17 @@ docker image ls coding-sandbox/workstation              # проверка: те
 
 ```bash
 sudo ./vnc-seat.sh init                 # шаблон /etc/vnc-seat.conf с комментариями (существующий не трогает)
-sudo nano /etc/vnc-seat.conf            # GATEWAY, ключ и модели LiteLLM, при нужде ALLOW_OUT
-sudo ./vnc-seat.sh create alice         # пароль спросит дважды — не попадёт в history
+sudo nano /etc/vnc-seat.conf            # GATEWAY, LITELLM_ADMIN_KEY, модели LiteLLM, при нужде ALLOW_OUT
+sudo ./vnc-seat.sh create alice         # пароль спросит дважды; ключ LiteLLM vnc-alice выпустится сам
 sudo ./vnc-seat.sh create bob --vnc-auth vncauth --no-sudo --vnc-port 5912 --bind 10.0.0.5
-sudo LLM_API_KEY=sk-... ./vnc-seat.sh create carol --model gpt-x   # свой ключ места
+sudo LLM_API_KEY=sk-... ./vnc-seat.sh create carol --model gpt-x   # ключ, выданный вручную
+sudo ./vnc-seat.sh create dave --no-gateway-key                    # без шлюза: только *-personal
 ```
 
 Ключи `/etc/vnc-seat.conf`: `GATEWAY` (GATEWAY-AI: имя, которое резолвится на хосте, например
 `ai-gateway-prod`, или IPv4; старый ключ `GATEWAY_IP` читается как синоним), `LLM_PORT=4000` (LiteLLM),
-`PROXY_PORT=3128` (Squid на том же хосте), `LLM_API_KEY` (ключ по умолчанию, можно пустым),
+`PROXY_PORT=3128` (Squid на том же хосте), `LITELLM_ADMIN_KEY`, `LITELLM_ADMIN_URL`, `LITELLM_CA_FILE`,
+`KEY_MAX_BUDGET=20`, `KEY_BUDGET_DURATION=30d` (см. «Ключи gateway»),
 `LLM_MODEL_DEFAULT`, `LLM_MODEL_FAST`, `CLAUDE_MODEL_OPUS/SONNET/HAIKU`, `NET_CIDR=172.31.0.0/24`,
 `ALLOW_OUT` (через пробел `cidr:порты/proto`, например `"10.0.5.17/32:22,443/tcp"`),
 `EGRESS=filtered|open`. Другой путь — env `VNC_SEAT_CONF`. Файл source-ится, только если владелец
@@ -46,8 +48,63 @@ VNC и отпечатки ключей хоста — сверьте их при
 В контейнер он идёт через временный env-файл 0600, не через `-e` (видно в `ps`). Он виден в
 `docker inspect` — то есть всем, у кого есть доступ к Docker (они и так root на хосте).
 
-Без ключа LiteLLM `claude`/`codex`/`opencode`/`pi` не настроены на шлюз (пометка в README на рабочем
+С `--no-gateway-key` `claude`/`codex`/`opencode`/`pi` не настроены на шлюз (пометка в README на рабочем
 столе); прокси и `*-personal` работают.
+
+## Ключи gateway
+
+У каждого места свой виртуальный ключ LiteLLM с алиасом `vnc-<login>` и своим бюджетом. Общий
+`LLM_API_KEY` в conf (прежняя версия) игнорируется с предупреждением.
+
+**Один раз, администратор gateway** заводит в LiteLLM пользователя `vnc-seat-host` с ролью
+`internal_user` и `max_budget` = общий лимит песочницы, и выдаёт ключ этого пользователя. Мастер-ключ
+на машину песочницы не кладётся: всё ниже — на стороне gateway.
+
+- UI LiteLLM (`/ui`): Internal Users → добавить пользователя `vnc-seat-host`, роль Internal User,
+  Max Budget = лимит; затем Virtual Keys → Create New Key, владелец — этот пользователь, алиас
+  `vnc-seat-host-admin`. (Пункты меню UI на стенде не проверялись, проверен API ниже.)
+- curl с мастер-ключом:
+
+```bash
+curl -sS http://ai-gateway-prod:4000/user/new -H "Authorization: Bearer $MASTER" -H 'Content-Type: application/json' \
+  -d '{"user_id":"vnc-seat-host","user_role":"internal_user","max_budget":500}'
+curl -sS http://ai-gateway-prod:4000/key/generate -H "Authorization: Bearer $MASTER" -H 'Content-Type: application/json' \
+  -d '{"user_id":"vnc-seat-host","key_alias":"vnc-seat-host-admin"}'     # поле "key" ответа — в conf
+```
+
+`/user/new` и сам возвращает ключ без алиаса — его можно удалить. Чтобы общий лимит сбрасывался
+помесячно, пользователю задают и `budget_duration` (на стенде не проверялось).
+
+В `/etc/vnc-seat.conf` (0600 root): `LITELLM_ADMIN_KEY=<ключ vnc-seat-host>`; `LITELLM_ADMIN_URL` —
+admin API, куда скрипт ходит с хоста напрямую (не через ретранслятор), по умолчанию
+`http://GATEWAY:LLM_PORT`; `KEY_MAX_BUDGET`/`KEY_BUDGET_DURATION` — бюджет каждого ключа места.
+HTTPS: `LITELLM_ADMIN_URL=https://...` (при `LLM_PORT=443` это значение по умолчанию), сертификат
+проверяется; внутренний CA — `LITELLM_CA_FILE=/путь/ca.pem`.
+
+- `create` без ключа выпускает `vnc-<login>` (`max_budget`, `budget_duration`, `metadata`:
+  `source=vnc-seat`, `login`, `host`) и кладёт его в env места. Ключ не печатается и не попадает в
+  argv: ключ `vnc-seat-host` — в конфиге curl (`-K`) во временном каталоге 0700, тело — stdin
+  (на стенде проверено опросом `ps` во время запросов). Если ключ с таким алиасом уже есть (место
+  удалили без отзыва), `create` останавливается с подсказкой: удалите старый в UI (Virtual Keys,
+  фильтр по Key Alias) или `rm <login>`, если ключ выпущен скриптом. Молча не перевыпускает.
+- `rm <login>` (и `--purge`) отзывает `vnc-<login>`; ошибка отзыва — предупреждение, место всё равно
+  удаляется. `passwd` ключ сохраняет (переносит из env старого контейнера).
+- Автовыпуск выключен (`LITELLM_ADMIN_KEY` пуст): `create` требует `--api-key` или
+  `sudo LLM_API_KEY=sk-... ./vnc-seat.sh create <login>`; без шлюза — `--no-gateway-key`.
+
+**Что может ключ `vnc-seat-host`** (проверено на LiteLLM v1.108.16 OSS): выпускать ключи себе с
+`max_budget`/`budget_duration`; удалять и видеть свои ключи. Ключ с `max_budget` больше бюджета
+пользователя выпускается, но потолок общий: при расходе пользователя ≥ `max_budget` любой его ключ
+получает `422 ExceededBudget: User=vnc-seat-host over budget`. **Не может** (403/401): удалить,
+изменить или прочитать чужой ключ; выпустить ключ на другой `user_id`; `/user/update` (ни роль, ни
+свой бюджет), `/user/new`, `/team/new`, `/model/new`; `/credentials`; чужие `/spend/logs`.
+`/model/info` ему доступен: ключей провайдеров там нет, но видны имена моделей и `api_base`.
+Риск: кто получил root на хосте песочницы, тратит в пределах общего лимита и может отозвать
+ключи всех мест — поэтому `max_budget` пользователя и есть потолок ущерба.
+
+**Учёт.** В LiteLLM все ключи мест принадлежат `vnc-seat-host`; разработчик виден по алиасу
+`vnc-<login>` и `metadata.login`. Расход: UI → Virtual Keys (Spend по каждому ключу, фильтр по
+алиасу `vnc-`) и Usage; API — `/user/info?user_id=vnc-seat-host` (общий), `/key/info`, `/spend/logs`.
 
 ## 3. Сеть, прокси, фаервол
 
@@ -148,7 +205,7 @@ journalctl -k | grep VNC-SEAT-DROP     # что было отброшено
 ```bash
 sudo ./vnc-seat.sh stop alice; sudo ./vnc-seat.sh start alice
 sudo ./vnc-seat.sh passwd alice       # пересоздаёт контейнер с новым паролем, home и ключи сохраняются
-sudo ./vnc-seat.sh rm alice           # тома остаются
+sudo ./vnc-seat.sh rm alice           # тома остаются; ключ vnc-alice отзывается
 sudo ./vnc-seat.sh rm alice --purge   # и тома (спросит подтверждение)
 ```
 

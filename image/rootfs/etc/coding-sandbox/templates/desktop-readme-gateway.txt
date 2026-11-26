@@ -9,6 +9,13 @@
   opencode    OpenCode               -> корпоративный LiteLLM
   pi          Pi coding agent        -> корпоративный LiteLLM
 
+Как выбрать модель (доступны модели, разрешённые вашему ключу на LiteLLM;
+список для OpenCode и Pi запрашивается у LiteLLM при старте места):
+  claude      /model <id> в сессии или claude --model <id>
+  codex       /model в сессии или codex -m <id>
+  opencode    /models в сессии или opencode run -m litellm/<id>; весь список — opencode models
+  pi          /model в сессии или pi --model litellm/<id>; список — pi --list-models litellm
+
 Проверить, что окружение на месте:  echo $ANTHROPIC_BASE_URL $OPENAI_BASE_URL
 
 Личная подписка (если администратор разрешил её домены на прокси):

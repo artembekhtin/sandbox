@@ -223,6 +223,14 @@ printf '%s\n' "${xvnc_args[@]}" | root_write "$RUN_DIR/xvnc.args" 0444
 # ---- 6. Окружение агентов для всех шеллов пользователя ----
 # 0640 root:<user> — ключ видит только пользователь; файл подхватывают /etc/profile и /etc/bash.bashrc
 q() { printf "export %s='%s'\n" "$1" "$2"; }
+np=
+if [ -n "${HTTP_PROXY:-}${HTTPS_PROXY:-}" ]; then
+  # Шлюз и loopback всегда мимо прокси: шлюз разрешён напрямую, OpenCode ходит в свой сервис на loopback
+  np="localhost,127.0.0.1,::1"
+  [ "$GATEWAY" = 0 ] || np="$np,$(printf '%s' "$LLM_GATEWAY_URL" | sed -E 's#^https?://([^/:]+).*#\1#')"
+  # Без повторов: vnc-seat передаёт в NO_PROXY те же localhost и gateway-ai
+  np=$(printf '%s' "$np${NO_PROXY:+,$NO_PROXY}" | tr ',' '\n' | awk 'NF && !seen[$0]++' | paste -sd, -)
+fi
 {
   echo "# Генерируется cs-entrypoint при старте места. Не править."
   q SEAT_NAME "$SEAT_NAME"
@@ -244,11 +252,6 @@ q() { printf "export %s='%s'\n" "$1" "$2"; }
     q PI_TELEMETRY 0
   fi
   if [ -n "${HTTP_PROXY:-}${HTTPS_PROXY:-}" ]; then
-    # Шлюз и loopback всегда мимо прокси: шлюз разрешён напрямую, OpenCode ходит в свой сервис на loopback
-    np="localhost,127.0.0.1,::1"
-    [ "$GATEWAY" = 0 ] || np="$np,$(printf '%s' "$LLM_GATEWAY_URL" | sed -E 's#^https?://([^/:]+).*#\1#')"
-    # Без повторов: vnc-seat передаёт в NO_PROXY те же localhost и gateway-ai
-    np=$(printf '%s' "$np${NO_PROXY:+,$NO_PROXY}" | tr ',' '\n' | awk 'NF && !seen[$0]++' | paste -sd, -)
     [ -z "${HTTP_PROXY:-}" ]  || { q HTTP_PROXY "$HTTP_PROXY"; q http_proxy "$HTTP_PROXY"; }
     [ -z "${HTTPS_PROXY:-}" ] || { q HTTPS_PROXY "$HTTPS_PROXY"; q https_proxy "$HTTPS_PROXY"; }
     q NO_PROXY "$np"; q no_proxy "$np"
@@ -268,9 +271,80 @@ else
   rm -f "$apt_proxy"
 fi
 
+# ---- 6b. Модели, разрешённые ключу на шлюзе ----
+# LiteLLM GET /v1/models отдаёт ровно модели ключа — их и предлагаем в OpenCode и Pi.
+# Шлюз недоступен или ответил ошибкой — старт не падает, в конфигах остаются DEFAULT и FAST.
+# Не дольше ~9 с: две попытки по 4 с и пауза 1 с.
+MODELS_MAX=200
+gateway_models() {
+  local cfg=$RUN_DIR/models.curl out=$RUN_DIR/models.json code=000 rc=0 i ids id
+  local -a bad=() wild=()
+  local -A seen=()
+  MODELS=("$LLM_MODEL_DEFAULT"); seen[$LLM_MODEL_DEFAULT]=1
+  [ -n "${seen[$LLM_MODEL_FAST]:-}" ] || { MODELS+=("$LLM_MODEL_FAST"); seen[$LLM_MODEL_FAST]=1; }
+  rm -f "$cfg" "$out"
+  # Ключ — в конфиге curl (0600 root), не в argv: printf встроенный, curl читает заголовок из файла
+  ( umask 077; printf 'header = "Authorization: Bearer %s"\n' "$LLM_API_KEY" > "$cfg" )
+  for i in 1 2; do
+    rc=0
+    # curl сам применяет *_proxy и NO_PROXY; http_proxy он понимает только строчными.
+    # NO_PROXY — тот же, что у агентов (с адресом шлюза), чтобы список брался тем же путём, что и запросы.
+    code=$(
+      unset LLM_API_KEY
+      [ -z "${HTTP_PROXY:-}" ]  || export http_proxy=$HTTP_PROXY
+      [ -z "${HTTPS_PROXY:-}" ] || export https_proxy=$HTTPS_PROXY
+      [ -z "$np" ] || export NO_PROXY=$np no_proxy=$np
+      curl -sS -K "$cfg" --connect-timeout 3 --max-time 4 --max-filesize 4000000 \
+        -o "$out" -w '%{http_code}' "$LLM_GATEWAY_URL/v1/models" 2>/dev/null
+    ) || rc=$?
+    # 4xx (неверный ключ) повторять бессмысленно; сеть и 5xx — одна повторная попытка
+    if [ "$rc" = 0 ] && [ "${code:0:1}" != 5 ]; then break; fi
+    [ "$i" = 2 ] || sleep 1
+  done
+  rm -f "$cfg"
+  if [ "$rc" != 0 ] || [ "$code" != 200 ]; then
+    rm -f "$out"
+    log "шлюз: список моделей ключа не получен ($([ "$rc" != 0 ] && echo "curl код $rc" || echo "HTTP $code")) — в OpenCode и Pi только LLM_MODEL_DEFAULT и LLM_MODEL_FAST"
+    return 0
+  fi
+  # Управляющие символы (в т.ч. перевод строки внутри id) заменяем меткой, не проходящей белый список
+  if ! ids=$(jq -r 'if (.data|type)=="array" then limit(5000; .data[] | .id? | strings
+                    | if test("[[:cntrl:]]") then "<ctrl>" else . end) else error("нет data") end' "$out" 2>/dev/null); then
+    rm -f "$out"
+    log "шлюз: ответ /v1/models не разобран — в OpenCode и Pi только LLM_MODEL_DEFAULT и LLM_MODEL_FAST"
+    return 0
+  fi
+  rm -f "$out"
+  local n_gw=0 n_over=0
+  while IFS= read -r id; do
+    [ -n "$id" ] || continue
+    n_gw=$((n_gw + 1))
+    # Wildcard-доступ LiteLLM (openrouter/*) — не модель, а шаблон
+    if [[ $id == *'*'* ]]; then wild+=("$id"); continue; fi
+    if ! [[ $id =~ $re_model ]]; then bad+=("$id"); continue; fi
+    [ -z "${seen[$id]:-}" ] || continue
+    if [ ${#MODELS[@]} -ge "$MODELS_MAX" ]; then n_over=$((n_over + 1)); continue; fi
+    MODELS+=("$id"); seen[$id]=1
+  done <<<"$ids"
+  if [ "$n_gw" = 0 ]; then
+    log "шлюз: /v1/models вернул пустой список — в OpenCode и Pi только LLM_MODEL_DEFAULT и LLM_MODEL_FAST"
+    return 0
+  fi
+  # id пришли извне: в лог — только печатные ASCII и не больше 200 байт на список
+  clean() { printf '%s' "$*" | LC_ALL=C tr -c ' -~' '?' | cut -b1-200; }
+  local msg="шлюз: id в ответе /v1/models — $n_gw, моделей в OpenCode и Pi — ${#MODELS[@]}"
+  [ ${#wild[@]} = 0 ] || msg+="; пропущены шаблоны (${#wild[@]}): $(clean "${wild[@]}")"
+  [ ${#bad[@]} = 0 ]  || msg+="; пропущены id недопустимого формата (${#bad[@]}): $(clean "${bad[@]}")"
+  [ "$n_over" = 0 ]   || msg+="; сверх лимита $MODELS_MAX отброшено $n_over"
+  if [ ${#bad[@]} != 0 ] || [ "$n_over" != 0 ]; then log "ПРЕДУПРЕЖДЕНИЕ: $msg"; else log "$msg"; fi
+}
+
 # ---- 7. Конфиги агентов (ключа в них нет) ----
 render() { envsubst "$(printf '${%s} ' "$@")"; }
 if [ "$GATEWAY" = 1 ]; then
+  gateway_models
+  MODELS_JSON=$(printf '%s\n' "${MODELS[@]}" | jq -R . | jq -sc .)
+
   # Managed settings действуют при любом CLAUDE_CONFIG_DIR и перекрывают env шелла, поэтому адреса
   # шлюза и моделей здесь нет (они в profile.d): иначе claude-personal не войдёт подпиской
   jq . "$TPL/claude-managed-settings.json.tmpl" | root_write /etc/claude-code/managed-settings.json 0644
@@ -285,7 +359,10 @@ if [ "$GATEWAY" = 1 ]; then
     | dev_write "$DEV_HOME/.codex/config.toml" 0600
   render CODEX_REQ_SANDBOX_LINE < "$TPL/codex-requirements.toml.tmpl" | root_write /etc/codex/requirements.toml 0644
 
-  render LLM_GATEWAY_URL LLM_MODEL_DEFAULT LLM_MODEL_FAST < "$TPL/opencode.json.tmpl" | jq . > /tmp/opencode.json
+  # models из шаблона — образец записи; заменяем списком MODELS в том же порядке (DEFAULT, FAST, остальные)
+  render LLM_GATEWAY_URL LLM_MODEL_DEFAULT LLM_MODEL_FAST < "$TPL/opencode.json.tmpl" \
+    | jq --argjson ids "$MODELS_JSON" '.providers.litellm.models = (reduce $ids[] as $m ({}; .[$m] = {name: $m}))' \
+    > /tmp/opencode.json
   # /etc — наивысший приоритет: policies оставляют только провайдера litellm (проверено: встроенные openai/* пропадают)
   root_write /etc/opencode/opencode.json 0644 < /tmp/opencode.json
   # В глобальном дублируем без policies: "update" документирован как ключ глобального файла
@@ -293,7 +370,8 @@ if [ "$GATEWAY" = 1 ]; then
   rm -f /tmp/opencode.json
 
   render LLM_GATEWAY_URL LLM_MODEL_DEFAULT LLM_MODEL_FAST < "$TPL/pi-models.json.tmpl" \
-    | jq '.providers.litellm.models |= unique_by(.id)' | dev_write "$DEV_HOME/.pi/agent/models.json" 0600
+    | jq --argjson ids "$MODELS_JSON" \
+        '.providers.litellm.models |= ((.[0] | del(.id)) as $p | [$ids[] | {id: .} + $p])' | dev_write "$DEV_HOME/.pi/agent/models.json" 0600
   render LLM_MODEL_DEFAULT < "$TPL/pi-settings.json.tmpl" | jq . | dev_write "$DEV_HOME/.pi/agent/settings.json" 0600
   log "место $SEAT_NAME ($SEAT_USER): конфиги сгенерированы, шлюз $LLM_GATEWAY_URL"
 else

@@ -7,7 +7,7 @@
 ## 1. Перенести и собрать
 
 ```bash
-sudo apt install git docker.io iproute2 iptables   # или Docker CE
+sudo apt install git docker.io iproute2 iptables socat   # или Docker CE; socat create поставит и сам
 git clone https://github.com/artembekhtin/sandbox && cd sandbox/vnc-seat
 sudo ./vnc-seat.sh build                                # ~15 мин, нужен интернет
 docker image ls coding-sandbox/workstation              # проверка: тег latest есть
@@ -22,20 +22,23 @@ docker image ls coding-sandbox/workstation              # проверка: те
 
 ```bash
 sudo ./vnc-seat.sh init                 # шаблон /etc/vnc-seat.conf с комментариями (существующий не трогает)
-sudo nano /etc/vnc-seat.conf            # GATEWAY_IP, ключ и модели LiteLLM, при нужде ALLOW_OUT
+sudo nano /etc/vnc-seat.conf            # GATEWAY, ключ и модели LiteLLM, при нужде ALLOW_OUT
 sudo ./vnc-seat.sh create alice         # пароль спросит дважды — не попадёт в history
 sudo ./vnc-seat.sh create bob --vnc-auth vncauth --no-sudo --vnc-port 5912 --bind 10.0.0.5
 sudo LLM_API_KEY=sk-... ./vnc-seat.sh create carol --model gpt-x   # свой ключ места
 ```
 
-Ключи `/etc/vnc-seat.conf`: `GATEWAY_IP` (адрес GATEWAY-AI), `LLM_PORT=4000` (LiteLLM),
+Ключи `/etc/vnc-seat.conf`: `GATEWAY` (GATEWAY-AI: имя, которое резолвится на хосте, например
+`ai-gateway-prod`, или IPv4; старый ключ `GATEWAY_IP` читается как синоним), `LLM_PORT=4000` (LiteLLM),
 `PROXY_PORT=3128` (Squid на том же хосте), `LLM_API_KEY` (ключ по умолчанию, можно пустым),
 `LLM_MODEL_DEFAULT`, `LLM_MODEL_FAST`, `CLAUDE_MODEL_OPUS/SONNET/HAIKU`, `NET_CIDR=172.31.0.0/24`,
 `ALLOW_OUT` (через пробел `cidr:порты/proto`, например `"10.0.5.17/32:22,443/tcp"`),
 `EGRESS=filtered|open`. Другой путь — env `VNC_SEAT_CONF`. Файл source-ится, только если владелец
-root и он не доступен на запись группе/всем; значения проверяются (IP, порты, CIDR, формат ключа).
-Флаги `create` перекрывают файл: `--gateway IP --llm-port N --proxy-port N --api-key KEY --model M
---fast-model M --claude-model M` (ключ можно и в env `LLM_API_KEY`).
+root и он не доступен на запись группе/всем; значения проверяются (имя/IP, порты, CIDR, формат ключа).
+Флаги `create` перекрывают файл: `--gateway ИМЯ|IP --llm-port N --proxy-port N --api-key KEY --model M
+--fast-model M --claude-model M` (ключ можно и в env `LLM_API_KEY`). Gateway общий для всех мест
+(один ретранслятор на хост): `--gateway`, отличный от `GATEWAY` в conf, — ошибка; без conf значение
+`--gateway` запоминается в `/etc/vnc-seat-relay.env`.
 
 Скрипт ждёт healthy и печатает `VNC: <ip>:<порт> логин <login>`, команду SSH, SHA-256 сертификата
 VNC и отпечатки ключей хоста — сверьте их при первом подключении. Проверка: `./vnc-seat.sh list`.
@@ -49,17 +52,31 @@ VNC и отпечатки ключей хоста — сверьте их при
 ## 3. Сеть, прокси, фаервол
 
 - Места — в docker-сети `vnc_net` (`NET_CIDR`, мост `br-vnc-seat`, `enable_icc=false`: места не
-  видят друг друга). В `/etc/hosts` места — `gateway-ai` → `GATEWAY_IP`.
+  видят друг друга). В `/etc/hosts` места — `gateway-ai` → адрес моста (первый адрес `NET_CIDR`,
+  по умолчанию `172.31.0.1`), он не зависит от IP gateway.
+- **Ретранслятор** `vnc-seat-relay@<порт>.service` (socat, экземпляры на `LLM_PORT` и `PROXY_PORT`):
+  слушает адрес моста и пересылает на `GATEWAY:<тот же порт>`. Имя резолвится заново на каждое
+  соединение (socat с `fork` резолвит в дочернем процессе — проверено на стенде), поэтому смена IP
+  gateway подхватывается без действий на хосте: в пределах TTL кэша резолвера хоста (если стоит
+  systemd-resolved/nscd), на стенде без кэша — сразу. Открытые соединения остаются на старом IP.
+  `freebind`: юнит стартует и до появления моста, от порядка старта docker не зависит. Таймаута
+  простоя нет (стримы LLM и CONNECT-туннели не рвутся), `keepalive` убирает мёртвые соединения.
+  Куда слать — `/etc/vnc-seat-relay.env` (`GATEWAY`, `LISTEN`); файлы юнитов пишет скрипт.
+  Юниты ставят `create` и `firewall install`; `firewall apply` после смены `GATEWAY`/портов/`NET_CIDR`
+  перегенерирует их и перезапускает (только при изменении — рестарт рвёт текущие соединения).
 - В контейнере `HTTP(S)_PROXY`/`http(s)_proxy=http://gateway-ai:PROXY_PORT`,
   `NO_PROXY=gateway-ai,localhost,127.0.0.1,::1`, `LLM_GATEWAY_URL=http://gateway-ai:LLM_PORT`.
   Весь веб (apt, npm, pip, git по https, подписки) идёт через Squid; для apt прокси дублируется в
   `/etc/apt/apt.conf.d/90cs-proxy` (apt не берёт env без `sudo -E`).
 - `EGRESS=filtered` (по умолчанию): цепочка `VNC-SEAT-EGRESS`, на неё прыжки из `DOCKER-USER`
   (наружу) и `INPUT` (к самому хосту) для `-i br-vnc-seat`. Разрешено: ответы (ESTABLISHED,RELATED),
-  `GATEWAY_IP:LLM_PORT` и `GATEWAY_IP:PROXY_PORT` по tcp, `ALLOW_OUT`. Остальное — DROP с записью в
+  ретранслятор — адрес моста `:LLM_PORT` и `:PROXY_PORT` по tcp (ACCEPT, чтобы не зависеть от
+  политики INPUT хоста), `ALLOW_OUT`. Прямого пути к gateway из мест нет: к нему ходит хост.
+  Остальные порты хоста и всё прочее наружу — DROP с записью в
   журнал ядра (`VNC-SEAT-DROP`, не больше 10 в минуту). Цепочка пересобирается одной транзакцией
   `iptables-restore --noflush`, повторный `apply` дублей не даёт.
-- **DNS из мест закрыт** — он не нужен: шлюз по IP через `/etc/hosts`, веб-имена резолвит Squid.
+- **DNS из мест закрыт** — он не нужен: `gateway-ai` — из `/etc/hosts`, имя gateway резолвит
+  ретранслятор на хосте, веб-имена — Squid.
   Утилиты, которые ходят в сеть мимо прокси по имени, работать не будут — так и задумано.
   Закрыт он двумя способами: порт 53 не разрешён в цепочке, а места создаются с `--dns 192.0.2.1`
   (немой адрес): при loopback-резолвере хоста (systemd-resolved, dnsmasq) встроенный DNS Docker
@@ -71,14 +88,18 @@ VNC и отпечатки ключей хоста — сверьте их при
   абсолютному пути — после переноса каталога `sudo ./vnc-seat.sh firewall install` ещё раз.
 
 ```bash
-sudo ./vnc-seat.sh firewall status     # цепочка со счётчиками, прыжки, состояние юнита
-sudo ./vnc-seat.sh firewall apply      # после правки conf (ALLOW_OUT, GATEWAY_IP, EGRESS)
-sudo ./vnc-seat.sh firewall install    # apply + systemd-юнит
+sudo ./vnc-seat.sh firewall status     # цепочка, прыжки, юниты; GATEWAY и во что он резолвится сейчас
+sudo ./vnc-seat.sh firewall apply      # после правки conf (ALLOW_OUT, GATEWAY, порты, EGRESS)
+sudo ./vnc-seat.sh firewall install    # socat при нужде + apply + systemd-юниты
 journalctl -k | grep VNC-SEAT-DROP     # что было отброшено
 ```
 
 - `EGRESS=open`: цепочка удаляется, места выходят куда угодно, включая внутреннюю сеть; скрипт
-  предупреждает. Прокси в env остаётся.
+  предупреждает. Прокси в env и ретранслятор остаются (`gateway-ai` — по-прежнему адрес моста).
+- **Места прежней версии** (созданы, когда `gateway-ai` в `/etc/hosts` места был IP gateway): после
+  обновления скрипта прямой путь к gateway закрыт, такое место надо пересоздать —
+  `sudo ./vnc-seat.sh passwd <login>` (home и ключи сохраняются, `gateway-ai` станет адресом моста;
+  проверено на стенде). Старый `GATEWAY_IP=` в conf переписывать не обязательно.
 
 ## 4. Агенты: шлюз и личные подписки
 
@@ -105,7 +126,7 @@ journalctl -k | grep VNC-SEAT-DROP     # что было отброшено
 ## 5. Squid на GATEWAY-AI (не в этом скрипте)
 
 Прокси с фильтром доменов живёт на GATEWAY-AI и настраивается его администратором; скрипт только
-пускает места к `GATEWAY_IP:PROXY_PORT`. Тестовый конфиг — `tests/squid.conf`.
+пересылает к `GATEWAY:PROXY_PORT` (на Squid запросы приходят с адреса хоста, а не мест). Тестовый конфиг — `tests/squid.conf`.
 
 Что разрешить на Squid для мест (проверено на тестовом стенде по `access.log`, `tests/squid.conf`):
 
@@ -130,6 +151,19 @@ sudo ./vnc-seat.sh passwd alice       # пересоздаёт контейне�
 sudo ./vnc-seat.sh rm alice           # тома остаются
 sudo ./vnc-seat.sh rm alice --purge   # и тома (спросит подтверждение)
 ```
+
+### Обновление скрипта и образа
+
+```bash
+cd ~/sandbox && git pull
+cd vnc-seat && sudo ./vnc-seat.sh build          # новый образ
+sudo ./vnc-seat.sh firewall install              # юниты фаервола и ретранслятора под новую версию
+sudo ./vnc-seat.sh passwd alice                  # пересоздать место на новом образе (home сохраняется)
+sudo ./vnc-seat.sh firewall status               # GATEWAY, во что резолвится, юниты active
+```
+
+Проверка: в месте `curl -s -o /dev/null -w '%{http_code}\n' $LLM_GATEWAY_URL/v1/models` — `401` (шлюз
+ответил, ключ не передавали), а не таймаут.
 
 ## Безопасность
 

@@ -9,6 +9,12 @@
   opencode    OpenCode          (вход: opencode auth login)
   pi          Pi coding agent   (вход: /login внутри pi)
 
+Как выбрать модель:
+  claude      /model <id> в сессии или claude --model <id>
+  codex       /model в сессии или codex -m <id>
+  opencode    /models в сессии или opencode run -m <провайдер>/<id>; весь список — opencode models
+  pi          /model в сессии или pi --model <провайдер>/<id>; весь список — pi --list-models
+
 Браузера в образе нет намеренно: ссылку для входа откройте в браузере на своём компьютере.
 claude-personal и codex-personal — то же, но с отдельными настройками (~/.claude-personal,
 ~/.codex-personal); codex-personal login --device-auth — вход подпиской ChatGPT по коду.

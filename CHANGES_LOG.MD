@@ -1125,3 +1125,21 @@
      # Сначала в подоболочке: ошибка настроек ключей не должна мешать удалить место
 ~~~~
 
+## 2026-12-03. Каталог LiteLLM в меню Codex
+
+Добавлен URL каталога моделей для провайдера LiteLLM в автоматически создаваемом конфиге Codex.
+
+### `image/rootfs/etc/coding-sandbox/templates/codex-config.toml.tmpl`
+
+~~~~diff
+--- a/image/rootfs/etc/coding-sandbox/templates/codex-config.toml.tmpl
++++ b/image/rootfs/etc/coding-sandbox/templates/codex-config.toml.tmpl
+@@ -10,6 +10,7 @@
+ [model_providers.litellm]
+ name = "LiteLLM"
+ base_url = "${LLM_GATEWAY_URL}/v1"
++model_catalog_url = "${LLM_GATEWAY_URL}/v1/models"
+ env_key = "LITELLM_API_KEY"
+ wire_api = "responses"
+ requires_openai_auth = false
+~~~~

@@ -1,0 +1,419 @@
+#!/bin/bash
+# shellcheck disable=SC2016  # $1/${VAR} в одинарных кавычках — для sh -c и envsubst, намеренно
+# Entrypoint рабочего места (root). При каждом старте перегенерирует всё, что зависит от env:
+# ключ или адрес шлюза могли смениться. Значения секретов никогда не печатаются.
+set -euo pipefail
+umask 022
+
+TPL=/etc/coding-sandbox/templates
+DEV_UID=1000 DEV_GID=1000
+RUN_DIR=/run/coding-sandbox
+HOSTKEYS=/etc/ssh/hostkeys
+
+die() { echo "cs-entrypoint: $*" >&2; exit 64; }
+log() { echo "cs-entrypoint: $*" >&2; }
+
+# Выполнить от пользователя места: файлы в home создаются владельцем, root не нужен DAC_OVERRIDE
+as_dev() { setpriv --reuid="$DEV_UID" --regid="$DEV_GID" --init-groups env HOME="$DEV_HOME" "$@"; }
+# stdin -> файл в home от имени пользователя, атомарно
+dev_write() {
+  local dst=$1 mode=$2
+  as_dev sh -c 'umask 077; mkdir -p "$(dirname "$1")" && cat > "$1.tmp" && chmod "$2" "$1.tmp" && mv -f "$1.tmp" "$1"' _ "$dst" "$mode"
+}
+# stdin -> root-файл, атомарно
+root_write() {
+  local dst=$1 mode=$2 group=${3:-root}
+  mkdir -p "$(dirname "$dst")"
+  cat > "$dst.tmp"; chown "root:$group" "$dst.tmp"; chmod "$mode" "$dst.tmp"; mv -f "$dst.tmp" "$dst"
+}
+
+# ---- 1. Переменные и формат значений ----
+# Белые списки символов: значения подставляются в shell, JSON и TOML без экранирования,
+# поэтому кавычки, $, `, \ и пробелы запрещены везде.
+re_url='^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$'
+re_model='^[][A-Za-z0-9._:/@+-]{1,200}$'
+re_key='^[A-Za-z0-9._~+/=-]{8,512}$'
+re_proxy='^[A-Za-z0-9._~:/@%+-]+$'
+re_noproxy='^[][A-Za-z0-9.,:*/-]*$'
+re_user='^[a-z_][a-z0-9_-]{0,31}$'
+
+# 1a. Пользователь. По умолчанию dev — контракт Ansible не меняется.
+SEAT_USER=${SEAT_USER:-dev}
+[[ $SEAT_USER =~ $re_user ]] || die "SEAT_USER: недопустимое имя"
+case "$SEAT_USER" in
+  root|daemon|bin|sys|sync|adm|sudo|shadow|staff|users|nogroup|nobody|sshd|messagebus|admin|wheel|operator|systemd-*|_*)
+    die "SEAT_USER: системное имя запрещено" ;;
+esac
+# Имя не должно совпадать с чужой учёткой или группой образа (uid/gid 1000 — наша)
+if u=$(getent passwd "$SEAT_USER"); then [ "$(cut -d: -f3 <<<"$u")" = "$DEV_UID" ] || die "SEAT_USER: имя занято системной учёткой"; fi
+if g=$(getent group "$SEAT_USER"); then [ "$(cut -d: -f3 <<<"$g")" = "$DEV_GID" ] || die "SEAT_USER: имя занято системной группой"; fi
+DEV_HOME=/home/$SEAT_USER
+
+SEAT_PASSWORD=${SEAT_PASSWORD:-}
+# Только видимые символы без пробелов: env-файл Docker не умеет кавычки, а хвостовой пробел потеряется незаметно
+[ -z "$SEAT_PASSWORD" ] || [[ $SEAT_PASSWORD =~ ^[[:graph:]]{8,128}$ ]] \
+  || die "SEAT_PASSWORD: 8–128 видимых символов без пробелов (значение не показываю)"
+[ -n "$SEAT_PASSWORD" ] || [ -n "${SSH_AUTHORIZED_KEYS:-}" ] \
+  || die "нужна хотя бы одна из переменных SSH_AUTHORIZED_KEYS или SEAT_PASSWORD"
+SEAT_SUDO=${SEAT_SUDO:-0}
+case "$SEAT_SUDO" in 0|1) ;; *) die "SEAT_SUDO: 0 или 1" ;; esac
+[ "$SEAT_SUDO" = 0 ] || [ -n "$SEAT_PASSWORD" ] || die "SEAT_SUDO=1 требует SEAT_PASSWORD: sudo спрашивает пароль"
+
+# 1b. VNC
+VNC_GEOMETRY=${VNC_GEOMETRY:-1920x1080}
+[[ $VNC_GEOMETRY =~ ^[0-9]{3,5}x[0-9]{3,5}$ ]] || die "VNC_GEOMETRY: формат ШИРИНАxВЫСОТА"
+if [ -z "${VNC_AUTH:-}" ]; then
+  if [ -n "$SEAT_PASSWORD" ] && [ -z "${VNC_PASSWORD:-}" ]; then VNC_AUTH=plain; else VNC_AUTH=vncauth; fi
+fi
+case "$VNC_AUTH" in
+  vncauth)
+    if [ -z "${VNC_PASSWORD:-}" ]; then
+      [ -n "$SEAT_PASSWORD" ] || die "не задана обязательная переменная VNC_PASSWORD"
+      log "VNC_AUTH=vncauth без VNC_PASSWORD: беру первые 8 символов SEAT_PASSWORD (VncAuth не шифрует трафик)"
+      VNC_PASSWORD=${SEAT_PASSWORD:0:8}
+    fi
+    [ ${#VNC_PASSWORD} -le 8 ] || log "VNC_PASSWORD длиннее 8 символов — VncAuth учитывает только первые 8"
+    [ ${#VNC_PASSWORD} -ge 6 ] || die "VNC_PASSWORD короче 6 символов" ;;
+  plain)
+    [ -n "$SEAT_PASSWORD" ] || die "VNC_AUTH=plain требует SEAT_PASSWORD"
+    [ -z "${VNC_PASSWORD:-}" ] || log "VNC_AUTH=plain: VNC_PASSWORD игнорируется, вход по логину и SEAT_PASSWORD" ;;
+  *) die "VNC_AUTH: vncauth или plain" ;;
+esac
+
+# 1c. Шлюз LLM: либо обе переменные, либо ни одной (агенты «как из коробки»)
+if [ -n "${LLM_GATEWAY_URL:-}" ] && [ -n "${LLM_API_KEY:-}" ]; then
+  GATEWAY=1
+elif [ -z "${LLM_GATEWAY_URL:-}" ] && [ -z "${LLM_API_KEY:-}" ]; then
+  GATEWAY=0
+else
+  die "LLM_GATEWAY_URL и LLM_API_KEY задаются только вместе"
+fi
+if [ "$GATEWAY" = 1 ]; then
+  [ -n "${LLM_MODEL_DEFAULT:-}" ] || die "не задана обязательная переменная LLM_MODEL_DEFAULT"
+  LLM_GATEWAY_URL=${LLM_GATEWAY_URL%/}
+  case "$LLM_GATEWAY_URL" in
+    */v1) log "LLM_GATEWAY_URL задан с /v1 — по контракту без него, отрезаю"; LLM_GATEWAY_URL=${LLM_GATEWAY_URL%/v1} ;;
+  esac
+  [[ $LLM_GATEWAY_URL =~ $re_url ]] || die "LLM_GATEWAY_URL: недопустимый формат"
+  [[ $LLM_API_KEY =~ $re_key ]] || die "LLM_API_KEY: недопустимый формат (значение не показываю)"
+  LLM_MODEL_FAST=${LLM_MODEL_FAST:-$LLM_MODEL_DEFAULT}
+  CLAUDE_MODEL_OPUS=${CLAUDE_MODEL_OPUS:-} CLAUDE_MODEL_SONNET=${CLAUDE_MODEL_SONNET:-} CLAUDE_MODEL_HAIKU=${CLAUDE_MODEL_HAIKU:-}
+  for v in LLM_MODEL_DEFAULT LLM_MODEL_FAST; do [[ ${!v} =~ $re_model ]] || die "$v: недопустимый формат"; done
+  for v in CLAUDE_MODEL_OPUS CLAUDE_MODEL_SONNET CLAUDE_MODEL_HAIKU; do
+    [ -z "${!v}" ] || [[ ${!v} =~ $re_model ]] || die "$v: недопустимый формат"
+  done
+  export LLM_GATEWAY_URL LLM_MODEL_DEFAULT LLM_MODEL_FAST CLAUDE_MODEL_OPUS CLAUDE_MODEL_SONNET CLAUDE_MODEL_HAIKU
+fi
+for v in HTTP_PROXY HTTPS_PROXY; do
+  [ -z "${!v:-}" ] || [[ ${!v} =~ $re_proxy ]] || die "$v: недопустимый формат"
+done
+[[ ${NO_PROXY:-} =~ $re_noproxy ]] || die "NO_PROXY: недопустимый формат"
+
+SEAT_NAME=${SEAT_NAME:-$(hostname)}
+[[ $SEAT_NAME =~ ^[A-Za-z0-9._-]{1,63}$ ]] || die "SEAT_NAME: недопустимый формат"
+# supervisord.conf и cs-xvnc берут имя пользователя и home отсюда
+SEAT_HOME=$DEV_HOME
+export SEAT_NAME SEAT_USER SEAT_HOME
+
+# ---- 2. Учётка: переименовать uid 1000 под SEAT_USER ----
+# usermod/groupmod правят /etc/passwd, /etc/shadow, /etc/group как владелец-root — DAC_OVERRIDE не нужен.
+# При рестарте контейнера имя уже нужное; при пересоздании образ снова даёт dev.
+cur_user=$(getent passwd "$DEV_UID" | cut -d: -f1)
+cur_group=$(getent group "$DEV_GID" | cut -d: -f1)
+if [ "$cur_user" != "$SEAT_USER" ]; then
+  usermod -l "$SEAT_USER" -d "$DEV_HOME" "$cur_user"
+  log "пользователь $cur_user переименован в $SEAT_USER"
+fi
+[ "$cur_group" = "$SEAT_USER" ] || groupmod -n "$SEAT_USER" "$cur_group"
+
+if [ -n "$SEAT_PASSWORD" ]; then
+  # Через stdin: в argv (ps) пароль не попадает
+  printf '%s:%s\n' "$SEAT_USER" "$SEAT_PASSWORD" | chpasswd
+else
+  # '*' вместо '!': при UsePAM no sshd не пускает даже по ключу в «заблокированную» учётку
+  usermod -p '*' "$SEAT_USER"
+fi
+if [ "$SEAT_SUDO" = 1 ]; then
+  usermod -aG sudo "$SEAT_USER"
+  if grep -q '^NoNewPrivs:[[:space:]]*1' /proc/self/status; then
+    log "SEAT_SUDO=1, но контейнер запущен с no-new-privileges: sudo работать не будет"
+  fi
+else
+  gpasswd -d "$SEAT_USER" sudo >/dev/null 2>&1 || true
+fi
+
+# ---- 3. Каталоги рантайма и home ----
+install -d -m 0755 /run/sshd
+install -d -m 0750 -o root -g "$DEV_GID" "$RUN_DIR"
+install -d -m 0700 -o "$DEV_UID" -g "$DEV_GID" /run/user/$DEV_UID
+if [ ! -d "$DEV_HOME" ]; then
+  log "$DEV_HOME не смонтирован томом — файлы пользователя пропадут при пересоздании контейнера"
+  install -d -m 0750 -o "$DEV_UID" -g "$DEV_GID" "$DEV_HOME"
+fi
+# Том, смонтированный в путь, которого нет в образе, Docker создаёт пустым и root-овым — забираем его
+if [ "$(stat -c %u "$DEV_HOME")" = 0 ] && [ -z "$(ls -A "$DEV_HOME")" ]; then
+  chown "$DEV_UID:$DEV_GID" "$DEV_HOME"
+fi
+[ "$(stat -c %u "$DEV_HOME")" = "$DEV_UID" ] || die "$DEV_HOME принадлежит не $SEAT_USER (uid $DEV_UID)"
+# Новый том уже инициализирован из образа; на старом томе докладываем недостающее, чужое не трогаем
+as_dev cp -r --update=none /etc/skel/. "$DEV_HOME/"
+as_dev chmod 0750 "$DEV_HOME"
+
+# ---- 4. SSH: ключи хоста (свои у каждого контейнера), authorized_keys, вход по паролю ----
+# Ключи хоста лежат на отдельном томе (/etc/ssh/hostkeys): при пересоздании контейнера
+# (обновление образа) они не меняются и known_hosts у бастиона не ломается.
+install -d -m 0700 "$HOSTKEYS"
+for t in ed25519 rsa; do
+  f=$HOSTKEYS/ssh_host_${t}_key
+  [ -s "$f" ] || ssh-keygen -q -t "$t" -N '' -f "$f"
+  chmod 0600 "$f"
+done
+as_dev install -d -m 0700 "$DEV_HOME/.ssh"
+if [ -n "${SSH_AUTHORIZED_KEYS:-}" ]; then
+  # Принимаем и реальные переводы строк, и буквальное \n из env-файла
+  keys=$(printf '%s\n' "$SSH_AUTHORIZED_KEYS" | sed 's/\\n/\n/g' | sed '/^[[:space:]]*$/d')
+  printf '%s\n' "$keys" | ssh-keygen -l -f /dev/stdin >/dev/null 2>&1 || die "SSH_AUTHORIZED_KEYS: не удалось разобрать ключи"
+  printf '%s\n' "$keys" | dev_write "$DEV_HOME/.ssh/authorized_keys" 0600
+  unset keys
+fi
+# Без SSH_AUTHORIZED_KEYS authorized_keys не трогаем: пользователь с паролем может добавить ключ сам (ssh-copy-id)
+printf 'AllowUsers %s\n' "$SEAT_USER" | root_write /etc/ssh/sshd_config.d/05-seat-user.conf 0644
+if [ -n "$SEAT_PASSWORD" ]; then
+  # Match — последним файлом: всё после Match относится к нему. Root запрещён глобально (PermitRootLogin no).
+  printf 'Match User %s\n    PasswordAuthentication yes\n' "$SEAT_USER" \
+    | root_write /etc/ssh/sshd_config.d/90-seat-password.conf 0644
+else
+  rm -f /etc/ssh/sshd_config.d/90-seat-password.conf
+fi
+sshd -t || die "sshd: конфигурация не прошла проверку"
+
+# ---- 5. VNC: файлы аутентификации вне home, чтобы пользователь не подменил их незаметно ----
+rm -f "$RUN_DIR/vncpasswd" "$RUN_DIR/vnc-plain.pwd" "$RUN_DIR"/vnc-tls.*
+xvnc_args=(-geometry "$VNC_GEOMETRY" -desktop "$SEAT_NAME")
+if [ "$VNC_AUTH" = vncauth ]; then
+  printf '%s\n' "$VNC_PASSWORD" | vncpasswd -f | root_write "$RUN_DIR/vncpasswd" 0440 "$SEAT_USER"
+  # VncAuth — потому что клиент это бастион (обычный RFB), а не браузер; TLS терминирует бастион/сеть
+  xvnc_args+=(-rfbauth "$RUN_DIR/vncpasswd" -SecurityTypes VncAuth)
+else
+  # Сертификат на томе ключей хоста: переживает пересоздание контейнера, как и ключи SSH,
+  # и отпечаток, однажды принятый клиентом, не меняется.
+  crt=$HOSTKEYS/vnc-tls.crt key=$HOSTKEYS/vnc-tls.key
+  if [ ! -s "$crt" ] || [ ! -s "$key" ]; then
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 \
+      -subj "/CN=$SEAT_NAME" -addext "subjectAltName=DNS:$SEAT_NAME" \
+      -keyout "$key.tmp" -out "$crt.tmp" 2>/dev/null
+    chmod 0600 "$key.tmp"; mv -f "$key.tmp" "$key"; mv -f "$crt.tmp" "$crt"
+    log "VNC: создан самоподписанный сертификат $crt"
+  fi
+  # Xvnc работает от пользователя, а /etc/ssh/hostkeys — 0700 root: копия в RUN_DIR
+  root_write "$RUN_DIR/vnc-tls.crt" 0444 < "$crt"
+  root_write "$RUN_DIR/vnc-tls.key" 0440 "$SEAT_USER" < "$key"
+  # pam_unix от непривилегированного Xvnc проверяет пароль через setgid unix_chkpwd, а под
+  # no-new-privileges setgid не срабатывает (проверено: отказ даже на верный пароль).
+  # Поэтому PAM-сервис cs-vnc — pam_pwdfile с копией хэша из /etc/shadow, читаемой только этим пользователем.
+  printf '%s:%s\n' "$SEAT_USER" "$(getent shadow "$SEAT_USER" | cut -d: -f2)" \
+    | root_write "$RUN_DIR/vnc-plain.pwd" 0440 "$SEAT_USER"
+  # X509Plain первым: с проверкой сертификата; TLSPlain (анонимный TLS) — для клиентов без X509
+  xvnc_args+=(-SecurityTypes "X509Plain,TLSPlain" -PlainUsers "$SEAT_USER" -PAMService cs-vnc
+              -X509Cert "$RUN_DIR/vnc-tls.crt" -X509Key "$RUN_DIR/vnc-tls.key")
+  log "VNC: вход по логину $SEAT_USER и паролю, TLS; SHA-256 сертификата: $(openssl x509 -in "$crt" -noout -fingerprint -sha256 | cut -d= -f2)"
+fi
+printf '%s\n' "${xvnc_args[@]}" | root_write "$RUN_DIR/xvnc.args" 0444
+
+# ---- 6. Окружение агентов для всех шеллов пользователя ----
+# 0640 root:<user> — ключ видит только пользователь; файл подхватывают /etc/profile и /etc/bash.bashrc
+q() { printf "export %s='%s'\n" "$1" "$2"; }
+np=
+if [ -n "${HTTP_PROXY:-}${HTTPS_PROXY:-}" ]; then
+  # Шлюз и loopback всегда мимо прокси: шлюз разрешён напрямую, OpenCode ходит в свой сервис на loopback
+  np="localhost,127.0.0.1,::1"
+  [ "$GATEWAY" = 0 ] || np="$np,$(printf '%s' "$LLM_GATEWAY_URL" | sed -E 's#^https?://([^/:]+).*#\1#')"
+  # Без повторов: vnc-seat уже исключает loopback и имя шлюза.
+  np=$(printf '%s' "$np${NO_PROXY:+,$NO_PROXY}" | tr ',' '\n' | awk 'NF && !seen[$0]++' | paste -sd, -)
+fi
+{
+  echo "# Генерируется cs-entrypoint при старте места. Не править."
+  q SEAT_NAME "$SEAT_NAME"
+  if [ "$GATEWAY" = 1 ]; then
+    q LLM_GATEWAY_URL "$LLM_GATEWAY_URL"
+    q LITELLM_API_KEY "$LLM_API_KEY"
+    q ANTHROPIC_BASE_URL "$LLM_GATEWAY_URL"
+    q ANTHROPIC_AUTH_TOKEN "$LLM_API_KEY"
+    [ -z "$CLAUDE_MODEL_OPUS" ]   || q ANTHROPIC_DEFAULT_OPUS_MODEL "$CLAUDE_MODEL_OPUS"
+    [ -z "$CLAUDE_MODEL_SONNET" ] || q ANTHROPIC_DEFAULT_SONNET_MODEL "$CLAUDE_MODEL_SONNET"
+    [ -z "$CLAUDE_MODEL_HAIKU" ]  || q ANTHROPIC_DEFAULT_HAIKU_MODEL "$CLAUDE_MODEL_HAIKU"
+    q OPENAI_BASE_URL "$LLM_GATEWAY_URL/v1"
+    q OPENAI_API_KEY "$LLM_API_KEY"
+    q LLM_MODEL_DEFAULT "$LLM_MODEL_DEFAULT"
+    q LLM_MODEL_FAST "$LLM_MODEL_FAST"
+    for v in CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC DISABLE_UPDATES DISABLE_AUTOUPDATER DISABLE_TELEMETRY \
+             DISABLE_ERROR_REPORTING DO_NOT_TRACK CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL \
+             PI_OFFLINE PI_SKIP_VERSION_CHECK OPENCODE_DISABLE_FREE_MODELS; do q "$v" 1; done
+    q PI_TELEMETRY 0
+  fi
+  if [ -n "${HTTP_PROXY:-}${HTTPS_PROXY:-}" ]; then
+    [ -z "${HTTP_PROXY:-}" ]  || { q HTTP_PROXY "$HTTP_PROXY"; q http_proxy "$HTTP_PROXY"; }
+    [ -z "${HTTPS_PROXY:-}" ] || { q HTTPS_PROXY "$HTTPS_PROXY"; q https_proxy "$HTTPS_PROXY"; }
+    q NO_PROXY "$np"; q no_proxy "$np"
+    # Без этого fetch() в Node игнорирует *_PROXY
+    q NODE_USE_ENV_PROXY 1
+  fi
+} | root_write /etc/profile.d/llm-gateway.sh 0640 "$SEAT_USER"
+
+# apt не берёт *_PROXY из окружения без sudo -E: прокси ему — отдельным файлом
+apt_proxy=/etc/apt/apt.conf.d/90cs-proxy
+if [ -n "${HTTP_PROXY:-}${HTTPS_PROXY:-}" ]; then
+  {
+    [ -z "${HTTP_PROXY:-}" ]  || printf 'Acquire::http::Proxy "%s";\n' "$HTTP_PROXY"
+    [ -z "${HTTPS_PROXY:-}" ] || printf 'Acquire::https::Proxy "%s";\n' "$HTTPS_PROXY"
+  } | root_write "$apt_proxy" 0644
+else
+  rm -f "$apt_proxy"
+fi
+
+# ---- 6b. Модели, разрешённые ключу на шлюзе ----
+# LiteLLM GET /v1/models отдаёт ровно модели ключа — их и предлагаем в OpenCode и Pi.
+# Шлюз недоступен или ответил ошибкой — старт не падает, в конфигах остаются DEFAULT и FAST.
+# Не дольше ~9 с: две попытки по 4 с и пауза 1 с.
+MODELS_MAX=200
+gateway_models() {
+  local cfg=$RUN_DIR/models.curl out=$RUN_DIR/models.json code=000 rc=0 i ids id
+  local -a bad=() wild=()
+  local -A seen=() listed=()
+  GATEWAY_MODELS=()
+  MODELS=("$LLM_MODEL_DEFAULT"); seen[$LLM_MODEL_DEFAULT]=1
+  [ -n "${seen[$LLM_MODEL_FAST]:-}" ] || { MODELS+=("$LLM_MODEL_FAST"); seen[$LLM_MODEL_FAST]=1; }
+  rm -f "$cfg" "$out"
+  # Ключ — в конфиге curl (0600 root), не в argv: printf встроенный, curl читает заголовок из файла
+  ( umask 077; printf 'header = "Authorization: Bearer %s"\n' "$LLM_API_KEY" > "$cfg" )
+  for i in 1 2; do
+    rc=0
+    # curl сам применяет *_proxy и NO_PROXY; http_proxy он понимает только строчными.
+    # NO_PROXY — тот же, что у агентов (с адресом шлюза), чтобы список брался тем же путём, что и запросы.
+    code=$(
+      unset LLM_API_KEY
+      [ -z "${HTTP_PROXY:-}" ]  || export http_proxy=$HTTP_PROXY
+      [ -z "${HTTPS_PROXY:-}" ] || export https_proxy=$HTTPS_PROXY
+      [ -z "$np" ] || export NO_PROXY=$np no_proxy=$np
+      curl -sS -K "$cfg" --connect-timeout 3 --max-time 4 --max-filesize 4000000 \
+        -o "$out" -w '%{http_code}' "$LLM_GATEWAY_URL/v1/models" 2>/dev/null
+    ) || rc=$?
+    # 4xx (неверный ключ) повторять бессмысленно; сеть и 5xx — одна повторная попытка
+    if [ "$rc" = 0 ] && [ "${code:0:1}" != 5 ]; then break; fi
+    [ "$i" = 2 ] || sleep 1
+  done
+  rm -f "$cfg"
+  if [ "$rc" != 0 ] || [ "$code" != 200 ]; then
+    rm -f "$out"
+    log "шлюз: список моделей ключа не получен ($([ "$rc" != 0 ] && echo "curl код $rc" || echo "HTTP $code")) — в OpenCode и Pi только LLM_MODEL_DEFAULT и LLM_MODEL_FAST"
+    return 0
+  fi
+  # Управляющие символы (в т.ч. перевод строки внутри id) заменяем меткой, не проходящей белый список
+  if ! ids=$(jq -r 'if (.data|type)=="array" then limit(5000; .data[] | .id? | strings
+                    | if test("[[:cntrl:]]") then "<ctrl>" else . end) else error("нет data") end' "$out" 2>/dev/null); then
+    rm -f "$out"
+    log "шлюз: ответ /v1/models не разобран — в OpenCode и Pi только LLM_MODEL_DEFAULT и LLM_MODEL_FAST"
+    return 0
+  fi
+  rm -f "$out"
+  local n_gw=0 n_over=0
+  while IFS= read -r id; do
+    [ -n "$id" ] || continue
+    n_gw=$((n_gw + 1))
+    # Wildcard-доступ LiteLLM (openrouter/*) — не модель, а шаблон
+    if [[ $id == *'*'* ]]; then wild+=("$id"); continue; fi
+    if ! [[ $id =~ $re_model ]]; then bad+=("$id"); continue; fi
+    if [ -z "${listed[$id]:-}" ] && [ ${#GATEWAY_MODELS[@]} -lt "$MODELS_MAX" ]; then
+      GATEWAY_MODELS+=("$id"); listed[$id]=1
+    fi
+    [ -z "${seen[$id]:-}" ] || continue
+    if [ ${#MODELS[@]} -ge "$MODELS_MAX" ]; then n_over=$((n_over + 1)); continue; fi
+    MODELS+=("$id"); seen[$id]=1
+  done <<<"$ids"
+  if [ "$n_gw" = 0 ]; then
+    log "шлюз: /v1/models вернул пустой список — в OpenCode и Pi только LLM_MODEL_DEFAULT и LLM_MODEL_FAST"
+    return 0
+  fi
+  # id пришли извне: в лог — только печатные ASCII и не больше 200 байт на список
+  clean() { printf '%s' "$*" | LC_ALL=C tr -c ' -~' '?' | cut -b1-200; }
+  local msg="шлюз: id в ответе /v1/models — $n_gw, моделей в OpenCode и Pi — ${#MODELS[@]}"
+  [ ${#wild[@]} = 0 ] || msg+="; пропущены шаблоны (${#wild[@]}): $(clean "${wild[@]}")"
+  [ ${#bad[@]} = 0 ]  || msg+="; пропущены id недопустимого формата (${#bad[@]}): $(clean "${bad[@]}")"
+  [ "$n_over" = 0 ]   || msg+="; сверх лимита $MODELS_MAX отброшено $n_over"
+  if [ ${#bad[@]} != 0 ] || [ "$n_over" != 0 ]; then log "ПРЕДУПРЕЖДЕНИЕ: $msg"; else log "$msg"; fi
+}
+
+# ---- 7. Конфиги агентов (ключа в них нет) ----
+render() { envsubst "$(printf '${%s} ' "$@")"; }
+CONTINUE_CONFIG="$DEV_HOME/.continue/config.yaml"
+CONTINUE_MARKER='# cs-entrypoint: Continue LiteLLM'
+if [ "$GATEWAY" = 1 ]; then
+  gateway_models
+  MODELS_JSON=$(printf '%s\n' "${MODELS[@]}" | jq -R . | jq -sc .)
+  GATEWAY_MODEL_LIST="  Список недоступен. Проверьте подключение к LiteLLM и перезапустите место."
+  if [ ${#GATEWAY_MODELS[@]} -gt 0 ]; then
+    GATEWAY_MODEL_LIST=$(printf '  %s\n' "${GATEWAY_MODELS[@]}")
+  fi
+  export GATEWAY_MODEL_LIST
+
+  # Continue сам обращается к /v1/models при загрузке локального конфига.
+  if as_dev test ! -e "$CONTINUE_CONFIG" || as_dev grep -qxF "$CONTINUE_MARKER" "$CONTINUE_CONFIG"; then
+    render LLM_GATEWAY_URL < "$TPL/continue-config.yaml.tmpl" | dev_write "$CONTINUE_CONFIG" 0600
+  fi
+
+  # Managed settings действуют при любом CLAUDE_CONFIG_DIR и перекрывают env шелла, поэтому адреса
+  # шлюза и моделей здесь нет (они в profile.d): иначе claude-personal не войдёт подпиской
+  jq . "$TPL/claude-managed-settings.json.tmpl" | root_write /etc/claude-code/managed-settings.json 0644
+
+  # Встроенная песочница Codex (bubblewrap/landlock) внутри контейнера недоступна — см. README;
+  # изоляцию даёт контейнер, поэтому разрешаем full-access, иначе Codex не выполнит ни одной команды
+  export CODEX_SANDBOX_LINE=${CODEX_SANDBOX_LINE:-'sandbox_mode = "danger-full-access"'}
+  export CODEX_REQ_SANDBOX_LINE=${CODEX_REQ_SANDBOX_LINE:-'allowed_sandbox_modes = ["read-only", "workspace-write", "danger-full-access"]'}
+  # /etc/codex действует и при CODEX_HOME=~/.codex-personal: провайдер litellm — только в ~/.codex
+  render CODEX_SANDBOX_LINE < "$TPL/codex-system-config.toml.tmpl" | root_write /etc/codex/config.toml 0644
+  render LLM_GATEWAY_URL LLM_MODEL_DEFAULT CODEX_SANDBOX_LINE < "$TPL/codex-config.toml.tmpl" \
+    | dev_write "$DEV_HOME/.codex/config.toml" 0600
+  render CODEX_REQ_SANDBOX_LINE < "$TPL/codex-requirements.toml.tmpl" | root_write /etc/codex/requirements.toml 0644
+
+  # models из шаблона — образец записи; заменяем списком MODELS в том же порядке (DEFAULT, FAST, остальные)
+  render LLM_GATEWAY_URL LLM_MODEL_DEFAULT LLM_MODEL_FAST < "$TPL/opencode.json.tmpl" \
+    | jq --argjson ids "$MODELS_JSON" '.providers.litellm.models = (reduce $ids[] as $m ({}; .[$m] = {name: $m}))' \
+    > /tmp/opencode.json
+  # /etc — наивысший приоритет: policies оставляют только провайдера litellm (проверено: встроенные openai/* пропадают)
+  root_write /etc/opencode/opencode.json 0644 < /tmp/opencode.json
+  # В глобальном дублируем без policies: "update" документирован как ключ глобального файла
+  jq 'del(.policies)' /tmp/opencode.json | dev_write "$DEV_HOME/.config/opencode/opencode.json" 0600
+  rm -f /tmp/opencode.json
+
+  render LLM_GATEWAY_URL LLM_MODEL_DEFAULT LLM_MODEL_FAST < "$TPL/pi-models.json.tmpl" \
+    | jq --argjson ids "$MODELS_JSON" \
+        '.providers.litellm.models |= ((.[0] | del(.id)) as $p | [$ids[] | {id: .} + $p])' | dev_write "$DEV_HOME/.pi/agent/models.json" 0600
+  render LLM_MODEL_DEFAULT < "$TPL/pi-settings.json.tmpl" | jq . | dev_write "$DEV_HOME/.pi/agent/settings.json" 0600
+  log "место $SEAT_NAME ($SEAT_USER): конфиги сгенерированы, шлюз $LLM_GATEWAY_URL"
+else
+  # Без шлюза агенты «как из коробки»: убираем наши конфиги, оставшиеся от прошлого режима на томе
+  rm -f /etc/claude-code/managed-settings.json /etc/codex/config.toml /etc/codex/requirements.toml /etc/opencode/opencode.json
+  if as_dev grep -qxF "$CONTINUE_MARKER" "$CONTINUE_CONFIG" 2>/dev/null; then
+    as_dev rm -f -- "$CONTINUE_CONFIG"
+  fi
+  for f in .codex/config.toml .config/opencode/opencode.json .pi/agent/models.json .pi/agent/settings.json; do
+    as_dev sh -c '[ ! -f "$1" ] || ! grep -q litellm "$1" || rm -f "$1"' _ "$DEV_HOME/$f"
+  done
+  log "место $SEAT_NAME ($SEAT_USER): шлюз LLM не задан, агенты не настроены — вход своими аккаунтами"
+fi
+
+# README на рабочем столе: перезаписываем только свой (с маркером) — правки пользователя не трогаем
+readme=$DEV_HOME/Desktop/README.txt
+if ! as_dev test -e "$readme" || as_dev grep -q '^# cs-entrypoint: README' "$readme"; then
+  if [ "$GATEWAY" = 1 ]; then rtpl=$TPL/desktop-readme-gateway.txt; else rtpl=$TPL/desktop-readme-own.txt; fi
+  if [ "$SEAT_SUDO" = 1 ]; then
+    SUDO_LINE="sudo есть (пароль — ваш пароль входа): apt install и прочее."
+  else
+    SUDO_LINE="sudo нет."
+  fi
+  export SUDO_LINE
+  render SEAT_HOME SUDO_LINE GATEWAY_MODEL_LIST < "$rtpl" | dev_write "$readme" 0644
+fi
+
+# ---- 8. Секреты не наследуются supervisord и его детьми: ключ пользователь получает только через profile.d ----
+exec env -u LLM_API_KEY -u VNC_PASSWORD -u SSH_AUTHORIZED_KEYS -u SEAT_PASSWORD "$@"

@@ -1,0 +1,13 @@
+#!/bin/sh
+# Claude Code по личной подписке Pro/Max, мимо LiteLLM.
+# Переменные шлюза приходят из /etc/profile.d/llm-gateway.sh — убираем их: с ними claude
+# не предложит вход по подписке. Отдельный CLAUDE_CONFIG_DIR держит токен подписки
+# и настройки отдельно от ~/.claude (там может быть env шлюза).
+unset ANTHROPIC_BASE_URL ANTHROPIC_AUTH_TOKEN ANTHROPIC_API_KEY ANTHROPIC_MODEL \
+      ANTHROPIC_DEFAULT_OPUS_MODEL ANTHROPIC_DEFAULT_SONNET_MODEL ANTHROPIC_DEFAULT_HAIKU_MODEL \
+      ANTHROPIC_SMALL_FAST_MODEL ANTHROPIC_CUSTOM_HEADERS \
+      CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY CLAUDE_CODE_OAUTH_TOKEN
+CLAUDE_CONFIG_DIR="$HOME/.claude-personal"
+export CLAUDE_CONFIG_DIR
+(umask 077; mkdir -p "$CLAUDE_CONFIG_DIR")
+exec claude "$@"

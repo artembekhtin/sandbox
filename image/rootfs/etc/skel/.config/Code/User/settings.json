@@ -1,0 +1,12 @@
+{
+  "telemetry.telemetryLevel": "off",
+  "update.mode": "none",
+  "update.showReleaseNotes": false,
+  "extensions.autoUpdate": "off",
+  "extensions.autoCheckUpdates": false,
+  "workbench.enableExperiments": false,
+  "workbench.startupEditor": "none",
+  "chat.disableAIFeatures": true,
+  "terminal.integrated.defaultProfile.linux": "bash",
+  "window.titleBarStyle": "custom"
+}

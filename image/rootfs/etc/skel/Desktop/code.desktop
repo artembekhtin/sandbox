@@ -1,0 +1,9 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Visual Studio Code
+Comment=Редактор
+Exec=/usr/local/bin/code --new-window %F
+Icon=vscode
+Terminal=false
+Categories=Development;IDE;

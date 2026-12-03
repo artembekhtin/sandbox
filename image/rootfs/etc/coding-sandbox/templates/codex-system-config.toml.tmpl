@@ -1,0 +1,15 @@
+# Генерируется entrypoint при каждом старте места. Правки здесь пропадут.
+# Системный слой действует и на codex (шлюз), и на codex-personal (подписка ChatGPT),
+# поэтому здесь только общее: без обновлений и аналитики. Провайдер — в ~/.codex/config.toml.
+check_for_update_on_startup = false
+${CODEX_SANDBOX_LINE}
+
+[analytics]
+enabled = false
+
+[feedback]
+enabled = false
+
+[otel]
+exporter = "none"
+metrics_exporter = "none"

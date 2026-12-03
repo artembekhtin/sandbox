@@ -1,0 +1,12 @@
+# cs-entrypoint: Continue LiteLLM
+name: Корпоративный LiteLLM
+version: 1.0.0
+schema: v1
+models:
+  - name: Модели LiteLLM
+    provider: openai
+    model: AUTODETECT
+    apiBase: "${LLM_GATEWAY_URL}/v1/"
+    apiKey: ${{ secrets.LITELLM_API_KEY }}
+    roles: [chat, edit, apply]
+    capabilities: [tool_use]

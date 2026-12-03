@@ -1,0 +1,16 @@
+#!/bin/sh
+# Codex по личной подписке ChatGPT, мимо LiteLLM. Вход без браузера: codex-personal login --device-auth
+# OPENAI_BASE_URL/OPENAI_API_KEY из профиля увели бы встроенного провайдера openai в шлюз.
+unset OPENAI_BASE_URL OPENAI_API_KEY LITELLM_API_KEY CODEX_API_KEY
+CODEX_HOME="$HOME/.codex-personal"
+export CODEX_HOME
+(umask 077; mkdir -p "$CODEX_HOME")
+# Свой файл не перезаписываем: пользователь мог дописать туда настройки
+if [ ! -e "$CODEX_HOME/config.toml" ]; then
+  (umask 077; cat > "$CODEX_HOME/config.toml" <<'TOML'
+# codex-personal: вход только подпиской ChatGPT (codex-personal login --device-auth)
+forced_login_method = "chatgpt"
+TOML
+  )
+fi
+exec codex "$@"

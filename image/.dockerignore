@@ -1,0 +1,5 @@
+# .env* с ключами не должны попасть в контекст сборки
+.env*
+tests/
+compose*.yaml
+README.md

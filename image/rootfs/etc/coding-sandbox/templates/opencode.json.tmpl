@@ -1,0 +1,22 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "update": "disable",
+  "model": "litellm/${LLM_MODEL_DEFAULT}",
+  "providers": {
+    "litellm": {
+      "name": "LiteLLM",
+      "env": ["LITELLM_API_KEY"],
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": { "baseURL": "${LLM_GATEWAY_URL}/v1" },
+      "models": {
+        "${LLM_MODEL_DEFAULT}": { "name": "${LLM_MODEL_DEFAULT}" },
+        "${LLM_MODEL_FAST}": { "name": "${LLM_MODEL_FAST}" }
+      }
+    }
+  },
+  "policies": [
+    { "action": "provider.use", "resource": "*", "effect": "deny" },
+    { "action": "provider.use", "resource": "litellm", "effect": "allow" },
+    { "action": "integration.use", "resource": "opencode", "effect": "deny" }
+  ]
+}

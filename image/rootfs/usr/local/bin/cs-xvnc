@@ -1,0 +1,6 @@
+#!/bin/bash
+# Xvnc от пользователя места. Аутентификацию и геометрию выбирает cs-entrypoint по env
+# (VNC_AUTH, VNC_GEOMETRY) — supervisord.conf от этого не зависит.
+set -eu
+mapfile -t args < /run/coding-sandbox/xvnc.args
+exec /usr/bin/Xvnc :1 -rfbport 5901 -depth 24 -AlwaysShared -AcceptSetDesktopSize -nolisten tcp "${args[@]}"
